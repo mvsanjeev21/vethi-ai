@@ -90,14 +90,35 @@ class VethiHUD:
         else:
             self.show()
 
-    def close(self) -> None:
+    def close(self, timeout: float = 2.0) -> None:
+        """Stop the tick loop, destroy the window and join the Tk thread."""
         self._stop_flag.set()
         self._visible = False
-        if self._root is not None:
+        root = self._root
+        if root is not None:
             try:
-                self._root.after(0, self._root.destroy)
+                root.after(0, self._shutdown_root)
             except Exception:
                 pass
+        thread = self._thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+        self._thread = None
+        self._root = None
+
+    def _shutdown_root(self) -> None:
+        root = self._root
+        self._root = None
+        if root is None:
+            return
+        try:
+            root.quit()
+        except Exception:
+            pass
+        try:
+            root.destroy()
+        except Exception:
+            pass
 
     def _set_visibility(self, visible: bool) -> None:
         self._visible = visible
@@ -210,7 +231,7 @@ class VethiHUD:
 
             def tick() -> None:
                 if self._stop_flag.is_set():
-                    root.destroy()
+                    self._shutdown_root()
                     return
                 try:
                     pushed = self._pushed
@@ -227,7 +248,12 @@ class VethiHUD:
                     status_lbl.configure(text=short_label)
                 except Exception:
                     pass
-                root.after(260, tick)
+                if self._stop_flag.is_set():
+                    return
+                try:
+                    root.after(260, tick)
+                except Exception:
+                    pass
 
             root.after(200, tick)
             root.mainloop()

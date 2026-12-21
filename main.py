@@ -21,6 +21,7 @@ import app_registry
 import brain
 import config
 import google_workspace
+import overlay
 from hud import VethiHUD
 from memory_store import MemoryStore
 import tools
@@ -232,6 +233,7 @@ class VethiAssistant:
 
         self.response = brain.ResponseModeController()
         self._silent = False
+        self._overlay_state = overlay.IDLE
         self._unsubscribe_state = brain.subscribe_state(self._on_agent_state)
 
         self.voice_profile: Any = None
@@ -241,6 +243,7 @@ class VethiAssistant:
         self._speak_lock = threading.Lock()
         self._worker: Optional[threading.Thread] = None
         self.hud: Optional[VethiHUD] = None
+        self.overlay: Optional[overlay.VethiOverlay] = None
         tools.set_notify_callback(self.speak)
 
     def get_hud_state(self) -> tuple[str, str]:
@@ -251,14 +254,31 @@ class VethiAssistant:
     def attach_hud(self, hud: VethiHUD) -> None:
         self.hud = hud
 
+    def attach_overlay(self, overlay_view: overlay.VethiOverlay) -> None:
+        self.overlay = overlay_view
+
     def attach_icon(self, icon: pystray.Icon) -> None:
         self.icon = icon
         self._refresh_icon()
 
-    def _set_state(self, state: str, label: str) -> None:
+    def _set_state(self, state: str, label: str, overlay_state: str | None = None) -> None:
+        target = overlay_state or overlay.state_for_tray(state)
+        if state == self.state and label == self.status_text and target == self._overlay_state:
+            return
         self.state = state
         self.status_text = label
+        self._overlay_state = target
         self._refresh_icon()
+        self._push_overlay(target, label)
+
+    def _push_overlay(self, state: str, label: str = "") -> None:
+        """Mirror the current state onto the click-through overlay (visual only)."""
+        if self.overlay is None:
+            return
+        try:
+            self.overlay.set_state(state, label if state == overlay.LISTENING else "")
+        except Exception as exc:
+            log.debug("Overlay update failed: %s", exc)
 
     AGENT_STATE_LABELS = {
         brain.AgentState.LISTENING: ("listening", "Listening"),
@@ -274,7 +294,7 @@ class VethiAssistant:
         if mapping is None:
             return
         icon_state, label = mapping
-        self._set_state(icon_state, label)
+        self._set_state(icon_state, label, overlay_state=state.value)
         if self.hud is not None:
             self.hud.push_state(icon_state, label)
 
@@ -595,6 +615,7 @@ class VethiAssistant:
 
         self._safe_log(memory, cmd, intent_name, reply_str)
         self.speak(reply_str)
+        self._set_state("listening", "Done", overlay_state=overlay.DONE)
 
     def _run_agent_command(self, cmd: str, memory: MemoryStore) -> None:
         """Open-ended path: the planner chains tools until the task is really done."""
@@ -618,14 +639,14 @@ class VethiAssistant:
         if result.status == "yielded":
             log.info("Agent yielded after %s turn(s).", result.turns)
             self._safe_log(memory, cmd, "agent_yielded", "Stopped by user.")
-            self._set_state("listening", "Listening")
             self.speak("Stopped.")
+            self._set_state("listening", "Stopped", overlay_state=overlay.DONE)
             return
 
         log.info("AGENT %s after %s turn(s): %s", result.status, result.turns, result.transcript)
         self._safe_log(memory, cmd, f"agent_{result.status}", result.summary)
         self.speak(result.summary)
-        self._set_state("listening", "Listening")
+        self._set_state("listening", "Done", overlay_state=overlay.DONE)
 
     def _run_single_shot(self, cmd: str, memory: MemoryStore) -> None:
         """Legacy fixed-intent path, used only when tool calling is unavailable."""
@@ -693,6 +714,7 @@ class VethiAssistant:
                     time.sleep(0.25)
                     continue
 
+                self._set_state("listening", "Listening")
                 try:
                     audio = self._record_once()
                 except Exception as exc:
@@ -793,6 +815,9 @@ def run_app(console: bool = False, no_tray: bool = False, quiet: bool = False) -
         return 0
 
     assistant = VethiAssistant(announce=not quiet)
+    overlay_view = overlay.VethiOverlay()
+    overlay_view.start()
+    assistant.attach_overlay(overlay_view)
     base_dir = Path(getattr(config, "BASE_DIR", Path(__file__).resolve().parent))
     log_path = Path(getattr(config, "LOG_PATH", base_dir / "vedhi_ai.log"))
     ensure_app_icon(base_dir / "vethi_icon.ico")
@@ -861,6 +886,8 @@ def run_app(console: bool = False, no_tray: bool = False, quiet: bool = False) -
     finally:
         if assistant.hud is not None:
             assistant.hud.close()
+        if assistant.overlay is not None:
+            assistant.overlay.close()
         assistant.stop()
         lock.release()
         log.info("%s exited cleanly.", APP_TITLE)

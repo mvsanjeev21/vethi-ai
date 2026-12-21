@@ -84,6 +84,21 @@ task is done or `AGENT_MAX_TURNS` (default 8) runs out.
 - The loop emits LISTENING, WORKING, SCANNING, DONE and IDLE to the overlay through
   `brain.subscribe_state()`.
 
+## Visual feedback
+
+`overlay.py` adds three click-through layers (`WS_EX_LAYERED | WS_EX_TRANSPARENT |
+WS_EX_TOPMOST`) that are driven by the same state machine as the tray, so they work in
+both REPLY and SILENT mode:
+
+- a compact pill at the top-center with a pulsing waveform while listening, a brief
+  "Done" on completion, then it fades;
+- a soft green glow around the screen edges while the agent is working;
+- a short green sweep across the focused window while it is scanning.
+
+It is a no-op stub when tkinter or Windows colour-key transparency is unavailable, and
+`OVERLAY_ENABLED=false` turns it off entirely. `hud.py` keeps its own small window; both
+close cleanly on shutdown (they destroy the window and join their thread).
+
 ## Privacy defaults
 
 WhatsApp messages are drafted, never auto-sent, until you change

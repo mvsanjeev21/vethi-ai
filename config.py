@@ -137,6 +137,9 @@ GROQ_FAST_MODEL: str = _env("GROQ_FAST_MODEL") or "openai/gpt-oss-20b"
 GROQ_STT_MODEL: str = _env("GROQ_STT_MODEL") or "whisper-large-v3-turbo"
 GEMINI_VISION_MODEL: str = _env("GEMINI_VISION_MODEL") or "gemini-3.5-flash-lite"
 
+# Click-through visual overlay (status pill, screen-edge glow, scanning sweep).
+OVERLAY_ENABLED: bool = (_env("OVERLAY_ENABLED") or "true").strip().lower() not in {"0", "false", "no", "off"}
+
 # Agent loop (open-ended tool calling). GROQ_FAST_MODEL is reused as the planner.
 AGENT_MODEL: str = _env("AGENT_MODEL") or GROQ_FAST_MODEL
 AGENT_MAX_TURNS: int = _env_int("AGENT_MAX_TURNS", 8)
