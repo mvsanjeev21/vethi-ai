@@ -35,3 +35,65 @@ Motto: Vethi is our motto! All work stayed strictly local and private (zero keys
 
 5. HOW TO LAUNCH
    - .\venv\Scripts\python.exe main.py
+
+=====================================================================
+ROUND 4 - PERSONAL TRAINING LAYER + PRE-WINDOWS FIXES (2026-12-21)
+=====================================================================
+Everything below stays on the laptop: no key, token, phone number or file
+content leaves the machine. 282 offline unit tests pass.
+
+0. PRE-WINDOWS FIXES (before the first real Windows run)
+   - VETHI's own mouse moves no longer look like a takeover: the activity
+     baseline is re-anchored before and after the 0.9s automation cooldown,
+     and Escape still aborts.
+   - Per-monitor DPI awareness (PMv2 -> shcore -> legacy) before the single
+     Tk root, so the HUD is crisp at 125% / 150% scaling.
+   - Overlay pill falls back to an opaque card if the colour key fails.
+   - Confirmation gate now also covers calendar events and
+     shutdown/restart/sleep/lock (typing and key presses stay unconfirmed).
+   - Desk clicks no longer reach Whisper: 2 active frames AND 0.08s of voiced
+     audio are required, while "stop" still clears the gate immediately.
+
+1. TRAIN IT ON YOUR HABITS (memory_store.py + brain.py)
+   - "when I say morning setup, open chrome and excel" -> saved routine, runs
+     when you say "morning setup".
+   - "remember that ..." / "always ..." / "next time ..." -> learned rules
+     (preference, correction, path_default, nickname).
+   - "forget rule X" / "forget routine Y" / "what have you learned".
+   - Learned context is phone-scrubbed and injected into the operator prompt.
+
+2. TRAIN IT ON YOUR VOICE (enroll_voice.py + voice_engine.py)
+   - Six varied phrases at normal distance + 2s ambient noise baseline.
+   - --append blends a new session into the existing profile (owner_voice.npy
+     is backed up to owner_voice.npy.bak first); --check prints a live cosine
+     score and a suggested threshold.
+   - Personal speech dictionary (speech_corrections.json, gitignored):
+     "when I say replay mode I mean reply mode" or "speech fix g mail to gmail".
+     Hot-reloaded, whole-phrase only, so "top" is never rewritten by accident.
+   - Routine names and dictionary words are appended to the Whisper prompt
+     under a 180-token budget (Whisper's hard limit is 224).
+
+3. TRAIN IT ON YOUR FILES (knowledge_base.py)
+   - Tray -> "Index Knowledge Folder...", or list folders in KNOWLEDGE_FOLDERS.
+   - Offline sqlite3 FTS5 + BM25 over txt, md, csv, pdf, docx and xlsx.
+   - Incremental (mtime + sha256), deletes pruned, 20 MB per-file cap.
+   - .env, keys.txt, credentials.json, token.json, *.npy, *.db, *.log, *.pem,
+     *.key and anything under .git/venv/__pycache__ are never read.
+   - "what did I write in my notes about the plumber" pulls short snippets with
+     source filenames into the agent prompt.
+
+4. TRAIN THE WAKE WORD (wake_word_engine.py + training/README_WAKEWORD.md)
+   - Optional offline "Hey Vethi" via onnxruntime and the openWakeWord
+     pipeline (melspectrogram -> embedding -> hey_vethi.onnx), 80 ms frames,
+     threshold 0.50, 1.5s cooldown.
+   - Free to train: the Colab notebook in training/README_WAKEWORD.md, with
+     ['hey vethi', 'hey veti', 'hey vedhi'] as the target phrases.
+   - Without the models or onnxruntime VETHI logs one line and keeps using the
+     Whisper text check - nothing breaks.
+
+HOW TO USE
+   .\venv\Scripts\python.exe enroll_voice.py          # once, then --append later
+   .\venv\Scripts\python.exe main.py                  # tray -> Index Knowledge Folder...
+   .\venv\Scripts\python.exe -m unittest test_agent test_overlay test_humanoid ^
+       test_ui_thread test_ui_windows test_phrases test_activity test_safety ^
+       test_training_memory test_training_voice test_knowledge_base test_wake_word

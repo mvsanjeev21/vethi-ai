@@ -19,6 +19,7 @@ import test_support  # noqa: F401  (headless stubs before the app imports)
 import brain
 import config
 import enroll_voice
+import main
 import voice_engine
 
 
@@ -184,6 +185,39 @@ class SpeechFixPhraseTests(unittest.TestCase):
     def test_routine_phrasing_still_wins_when_it_has_a_comma(self) -> None:
         result = brain.try_local_shortcut("when I say morning setup, open chrome and excel")
         self.assertEqual(result["intent"], "save_routine")
+
+
+class SpeechFixHandlerTests(unittest.TestCase):
+    """The "when I say X I mean Y" intent must write the dictionary end to end."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dict_path = Path(self._tmp.name) / "speech_corrections.json"
+        patcher = unittest.mock.patch.object(config, "SPEECH_CORRECTIONS_FILE", self.dict_path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        config._CORRECTIONS_CACHE["mtime"] = None
+
+    def run_intent(self, intent: dict) -> str:
+        with unittest.mock.patch.object(main, "_refresh_stt_terms", lambda _memory: None):
+            return main.VethiAssistant._handle_learning_intent(None, intent, None)
+
+    def test_handler_saves_and_applies_the_correction(self) -> None:
+        intent = brain.try_local_shortcut("when I say g mail I mean gmail")
+        reply = self.run_intent(intent)
+        self.assertIn("gmail", reply)
+        self.assertEqual(brain._correct_text("open g mail"), "open gmail")
+
+    def test_handler_rejects_an_empty_correction(self) -> None:
+        reply = self.run_intent({"intent": "speech_fix", "target": "", "message": "gmail"})
+        self.assertIn("need", reply.lower())
+
+    def test_teaching_phrase_is_not_rewritten_by_the_dictionary(self) -> None:
+        config.save_speech_correction("replay mode", "reply mode")
+        intent = brain.try_local_shortcut("when I say replay mode I mean reply mode")
+        self.assertEqual(intent["intent"], "speech_fix")
+        self.assertEqual(intent["target"], "replay mode")
 
 
 class SttPromptTests(unittest.TestCase):

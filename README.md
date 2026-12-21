@@ -181,11 +181,16 @@ python -m unittest test_agent -v
 
 The rest of the cross-platform suites run the same way: `test_overlay`, `test_humanoid`,
 `test_ui_thread`, `test_ui_windows`, `test_phrases`, `test_activity` (user-takeover
-detection) and `test_safety` (the confirmation gate).
+detection), `test_safety` (the confirmation gate) and one suite per training layer:
+`test_training_memory`, `test_training_voice`, `test_knowledge_base`, `test_wake_word`.
 
 ```
-python -m unittest test_agent test_overlay test_humanoid test_ui_thread test_ui_windows test_phrases test_activity test_safety
+python -m unittest test_agent test_overlay test_humanoid test_ui_thread test_ui_windows ^
+  test_phrases test_activity test_safety test_training_memory test_training_voice ^
+  test_knowledge_base test_wake_word
 ```
+
+282 tests, all offline (no keys, no microphone, no Windows).
 
 Offline scripts: `test_brain.py`, `test_actions.py`, `test_upgrades.py`, `test_voice.py`.
 They need Windows, a microphone, a populated Start Menu and a live `.env`, so run them on

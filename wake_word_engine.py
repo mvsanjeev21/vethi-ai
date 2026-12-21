@@ -43,6 +43,14 @@ MEL_MODEL_NAME = "melspectrogram.onnx"
 EMBEDDING_MODEL_NAME = "embedding_model.onnx"
 
 
+def _as_float(value: Any, default: float) -> float:
+    """Config values can be blank or malformed; a bad number must not stop startup."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float(default)
+
+
 def _session_input_name(session: Any, fallback: str) -> str:
     """Read the first input name so the models can be re-exported freely."""
     try:
@@ -67,11 +75,11 @@ class WakeWordEngine:
     ) -> None:
         self.model_dir = Path(model_dir or getattr(config, "WAKEWORD_MODEL_DIR", Path("models")))
         self.model_path = Path(model_path or getattr(config, "WAKEWORD_MODEL_PATH", self.model_dir / "hey_vethi.onnx"))
-        self.threshold = float(
-            threshold if threshold is not None else getattr(config, "WAKEWORD_THRESHOLD", 0.50)
+        self.threshold = _as_float(
+            threshold if threshold is not None else getattr(config, "WAKEWORD_THRESHOLD", 0.50), 0.50
         )
-        self.cooldown = float(
-            cooldown if cooldown is not None else getattr(config, "WAKEWORD_COOLDOWN_SECONDS", 1.5)
+        self.cooldown = _as_float(
+            cooldown if cooldown is not None else getattr(config, "WAKEWORD_COOLDOWN_SECONDS", 1.5), 1.5
         )
         self.available = False
         self.last_score = 0.0
@@ -87,7 +95,11 @@ class WakeWordEngine:
         if sessions is not None:
             self._install_sessions(*sessions)
         else:
-            self._load()
+            try:
+                self._load()
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.info("Local wake word unavailable (%s); using Whisper text matching.", exc)
+                self.available = False
 
     # -- loading ------------------------------------------------------------
     def _load(self) -> None:
@@ -184,23 +196,8 @@ class WakeWordEngine:
 
 
 def create_engine(**kwargs: Any) -> WakeWordEngine:
-    """Build the engine once at startup; logs a single INFO line either way."""
-    try:
-        return WakeWordEngine(**kwargs)
-    except Exception as exc:  # pragma: no cover - defensive
-        logger.info("Local wake word unavailable (%s); using Whisper text matching.", exc)
-        engine = WakeWordEngine.__new__(WakeWordEngine)
-        engine.available = False
-        engine.model_dir = Path(getattr(config, "WAKEWORD_MODEL_DIR", Path("models")))
-        engine.model_path = Path(getattr(config, "WAKEWORD_MODEL_PATH", engine.model_dir / "hey_vethi.onnx"))
-        engine.threshold = float(getattr(config, "WAKEWORD_THRESHOLD", 0.5))
-        engine.cooldown = float(getattr(config, "WAKEWORD_COOLDOWN_SECONDS", 1.5))
-        engine.last_score = 0.0
-        engine._audio = np.zeros(0, dtype=np.float32)
-        engine._embeddings = collections.deque(maxlen=EMBEDDING_WINDOW)
-        engine._last_trigger = 0.0
-        engine._mel = engine._embed = engine._wake = None
-        return engine
+    """Build the engine once at startup; it never raises and logs one INFO line."""
+    return WakeWordEngine(**kwargs)
 
 
 def listen_for_wake_word(engine: WakeWordEngine, device: int | None = None, stop_event: Any = None) -> bool:

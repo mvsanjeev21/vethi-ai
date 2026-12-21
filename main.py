@@ -780,6 +780,8 @@ class VethiAssistant:
                 _refresh_stt_terms(memory)
                 return f"Got it. When you say {target}, I will {message}."
             if intent == "speech_fix":
+                if not target or not message:
+                    return "I need both parts. Say: when I say X I mean Y."
                 config.save_speech_correction(target, message)
                 log.info("DECISION speech_fix_saved: %r -> %r", target, message)
                 _refresh_stt_terms(memory)
