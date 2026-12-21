@@ -21,3 +21,4 @@ speech_corrections.json
 owner_voice_meta.json
 owner_voice.npy.bak
 knowledge_base.db*
+models/*.onnx

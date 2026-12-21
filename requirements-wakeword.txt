@@ -1,0 +1,5 @@
+# Optional: offline "Hey Vethi" wake word.
+# Install with:  .\venv\Scripts\pip install -r requirements-wakeword.txt
+# Windows + Python 3.13 uses the cp313-win_amd64 wheel, which onnxruntime ships.
+# The three .onnx models are NOT in this repo - see training/README_WAKEWORD.md.
+onnxruntime>=1.20

@@ -23,6 +23,7 @@ import config
 import google_workspace
 import humanoid_view
 import overlay
+import wake_word_engine
 import ui_thread
 from hud import VethiHUD
 from memory_store import MemoryStore
@@ -239,6 +240,7 @@ def _refresh_stt_terms(memory: MemoryStore | None) -> None:
 class VethiAssistant:
     def __init__(self, announce: bool = True) -> None:
         self.stop_event = threading.Event()
+        self._wake_engine: Any = None
         self.force_listen_event = threading.Event()
         self.paused = False
         self.announce = announce
@@ -921,8 +923,18 @@ class VethiAssistant:
             return True
         return actions.activity.user_active()
 
+    def _load_wake_engine(self) -> Any:
+        """Build the optional offline wake word engine (logs one line either way)."""
+        try:
+            self._wake_engine = wake_word_engine.create_engine()
+        except Exception as exc:
+            log.warning("Local wake word engine could not start: %s", exc)
+            self._wake_engine = None
+        return self._wake_engine
+
     def _run_loop(self) -> None:
         self._load_voice_profile()
+        self._load_wake_engine()
         # Pre-warm local app index in background without slowing startup
         threading.Thread(target=app_registry.load_index, name="vethi-app-preload", daemon=True).start()
         db_path = Path(getattr(config, "MEMORY_DB_PATH", Path(config.BASE_DIR) / "vedhi_memory.db"))
@@ -956,6 +968,18 @@ class VethiAssistant:
                     continue
 
                 self._set_state("listening", "Listening")
+                local_wake = bool(self._wake_engine is not None and self._wake_engine.available)
+                if local_wake:
+                    try:
+                        if not wake_word_engine.listen_for_wake_word(
+                            self._wake_engine, stop_event=self.stop_event
+                        ):
+                            continue
+                    except Exception as exc:
+                        log.warning("Local wake word listen failed: %s", exc)
+                        time.sleep(0.5)
+                        continue
+                    log.info("DECISION local_wake_word: detected, capturing the command")
                 try:
                     audio = self._record_once()
                 except Exception as exc:
@@ -988,7 +1012,7 @@ class VethiAssistant:
                     if handled:
                         continue
 
-                if force_now:
+                if force_now or local_wake:
                     command_text = _strip_wake_words(transcript) or transcript
                     self._handle_command(command_text, memory)
                     self.start_follow_up_window()

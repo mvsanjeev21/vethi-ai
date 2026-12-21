@@ -29,6 +29,23 @@ def _env_int_optional(name: str) -> int | None:
     return None
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return float(default)
+    try:
+        return float(raw)
+    except ValueError:
+        return float(default)
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name, "").strip().lower()
+    if not raw:
+        return bool(default)
+    return raw in {"1", "true", "yes", "on"}
+
+
 def _env_int(name: str, default: int) -> int:
     value = _env_int_optional(name)
     return default if value is None else value
@@ -138,6 +155,18 @@ SILENCE_ENDPOINT_SECONDS: float = 0.65
 MIN_SPEECH_FRAMES: int = 2
 MIN_ACTIVE_SPEECH_SECONDS: float = 0.08
 FOLLOW_UP_WINDOW_SECONDS: float = 25.0
+
+# Optional offline wake word (see training/README_WAKEWORD.md). Off by default:
+# without onnxruntime and the three .onnx files VETHI keeps using Whisper text.
+USE_LOCAL_WAKEWORD: bool = _env_flag("USE_LOCAL_WAKEWORD", False)
+WAKEWORD_MODEL_DIR: Path = BASE_DIR / (_env("WAKEWORD_MODEL_DIR") or "models")
+WAKEWORD_MODEL_PATH: Path = Path(
+    _env("WAKEWORD_MODEL_PATH") or (WAKEWORD_MODEL_DIR / "hey_vethi.onnx")
+)
+if not WAKEWORD_MODEL_PATH.is_absolute():
+    WAKEWORD_MODEL_PATH = BASE_DIR / WAKEWORD_MODEL_PATH
+WAKEWORD_THRESHOLD: float = _env_float("WAKEWORD_THRESHOLD", 0.50)
+WAKEWORD_COOLDOWN_SECONDS: float = 1.5
 
 VOICE_PROFILE_PATH: Path = BASE_DIR / "owner_voice.npy"
 VOICE_PROFILE_META_PATH: Path = BASE_DIR / "owner_voice_meta.json"

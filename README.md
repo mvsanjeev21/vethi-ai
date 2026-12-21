@@ -137,6 +137,38 @@ WhatsApp messages are drafted, never auto-sent, until you change
 `AUTO_SEND_WHATSAPP` / `REQUIRE_CONFIRM_BEFORE_SEND` in `config.py`. Contact phone
 numbers stay in the local SQLite database and are not sent to any model.
 
+## Training VETHI (4 Ways)
+
+Everything below is local: nothing is uploaded, and every artifact is gitignored.
+
+**1. Habits, routines and corrections** - just talk:
+
+| Say | What happens |
+|---|---|
+| "when I say morning setup, open Chrome and Excel" | saves a routine; saying "morning setup" runs it |
+| "remember that I like filter coffee" | saves a preference used in every agent prompt |
+| "next time open notepad instead" | saves a correction |
+| "forget routine morning setup" | deletes it |
+| "what have you learned" | reads your rules and routines back |
+
+**2. Your voice** - run `python enroll_voice.py` once (six short phrases). Use
+`--append` to blend a new session into the old profile and `--check` to see a
+live similarity score. Fix a repeated mishear by saying
+"when I say replay mode I mean reply mode"; it is saved to
+`speech_corrections.json` and reloaded without a restart.
+
+**3. Your files** - right-click the tray icon -> **Index Knowledge Folder...**,
+or list folders in `KNOWLEDGE_FOLDERS` in `.env`. Then ask
+"what did I write in my notes about the plumber" and VETHI searches your own
+txt, md, csv, pdf, docx and xlsx files offline (FTS5 + BM25). Secrets, keys,
+databases and logs are never indexed.
+
+**4. A local wake word** - optional and free: follow
+[`training/README_WAKEWORD.md`](training/README_WAKEWORD.md) to train
+"Hey Vethi" with the openWakeWord Colab trainer, drop the three `.onnx` files in
+`models/`, install `requirements-wakeword.txt` and set
+`USE_LOCAL_WAKEWORD=true`. Without it VETHI keeps using the Whisper text check.
+
 ## Tests
 
 Cross-platform unit tests (no keys, no microphone, no Windows): `test_agent.py` mocks the

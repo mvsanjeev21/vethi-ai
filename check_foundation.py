@@ -110,6 +110,29 @@ def collect_results() -> list[tuple[str, str, str]]:
         except Exception as exc:
             rows.append(_row(f"Import {package}", "FAIL", exc.__class__.__name__))
 
+    # Optional offline wake word: never a FAIL, it is an opt-in extra.
+    try:
+        _import_quietly("onnxruntime")
+        onnx_status, onnx_detail = "PASS", "onnxruntime importable"
+    except Exception:
+        onnx_status, onnx_detail = "WARN", "optional: pip install -r requirements-wakeword.txt"
+    rows.append(_row("Local wake word runtime", onnx_status, onnx_detail))
+
+    model_dir = BASE_DIR / "models"
+    model_file = model_dir / "hey_vethi.onnx"
+    base_models = [model_dir / "melspectrogram.onnx", model_dir / "embedding_model.onnx"]
+    missing_models = [path.name for path in [model_file, *base_models] if not path.is_file()]
+    if not missing_models:
+        rows.append(_row("Local wake word models", "PASS", "models/hey_vethi.onnx"))
+    else:
+        rows.append(
+            _row(
+                "Local wake word models",
+                "WARN",
+                "optional: " + ", ".join(missing_models) + " (see training/README_WAKEWORD.md)",
+            )
+        )
+
     env_path = BASE_DIR / ".env"
     if not env_path.is_file():
         rows.append(_row(".env keys", "FAIL", ".env is missing"))
