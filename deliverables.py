@@ -1,0 +1,187 @@
+"""Deliverable builders for VETHI AI: clean .xlsx workbooks and .docx documents.
+
+Pure Python (openpyxl + python-docx), no Windows APIs, so the builders stay
+unit-testable off the target machine.
+"""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Sequence
+
+from docx import Document
+from docx.shared import Pt
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
+
+DEFAULT_OUTPUT_DIR: Path = Path.home() / "Documents" / "VETHI Deliverables"
+SUPPORTED_KINDS: tuple[str, ...] = ("xlsx", "docx")
+
+_HEADER_FILL = PatternFill("solid", fgColor="1F2937")
+_HEADER_FONT = Font(bold=True, color="FFFFFF")
+_TITLE_FONT = Font(bold=True, size=14)
+
+
+def normalize_kind(kind: str) -> str:
+    """Return 'xlsx' or 'docx', raising ValueError for anything else."""
+    clean = (kind or "").strip().lower().lstrip(".")
+    aliases = {
+        "xlsx": "xlsx", "excel": "xlsx", "spreadsheet": "xlsx", "sheet": "xlsx", "csv": "xlsx",
+        "docx": "docx", "word": "docx", "document": "docx", "doc": "docx", "report": "docx",
+    }
+    if clean not in aliases:
+        raise ValueError(f"Unsupported deliverable kind '{kind}'. Use 'xlsx' or 'docx'.")
+    return aliases[clean]
+
+
+def _safe_stem(name: str, kind: str) -> str:
+    stem = re.sub(r"[^A-Za-z0-9 _.-]+", "", (name or "").strip()).strip(" .")
+    if not stem:
+        stem = f"vethi_report_{datetime.now():%Y%m%d_%H%M%S}"
+    suffix = f".{kind}"
+    if stem.lower().endswith(suffix):
+        stem = stem[: -len(suffix)]
+    return stem
+
+
+def output_path(filename: str, kind: str, out_dir: Path | str | None = None) -> Path:
+    """Resolve the destination path for a deliverable, creating the folder."""
+    base = Path(out_dir) if out_dir else DEFAULT_OUTPUT_DIR
+    base.mkdir(parents=True, exist_ok=True)
+    return base / f"{_safe_stem(filename, kind)}.{kind}"
+
+
+def _clean_rows(rows: Sequence[Sequence[Any]] | None) -> list[list[Any]]:
+    clean: list[list[Any]] = []
+    for row in rows or []:
+        if isinstance(row, (list, tuple)):
+            clean.append(["" if cell is None else str(cell) for cell in row])
+        elif row is None:
+            continue
+        else:
+            clean.append([str(row)])
+    return clean
+
+
+def _column_count(columns: Sequence[str] | None, rows: list[list[Any]]) -> int:
+    widest = max((len(row) for row in rows), default=0)
+    return max(widest, len(columns or [])) or 1
+
+
+def build_workbook(
+    path: Path,
+    title: str = "",
+    columns: Sequence[str] | None = None,
+    rows: Sequence[Sequence[Any]] | None = None,
+    sheet_name: str = "Report",
+) -> Path:
+    """Write a styled workbook: title, frozen bold header row, auto column widths."""
+    data = _clean_rows(rows)
+    headers = [str(c) for c in (columns or [])]
+    width = _column_count(headers, data)
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = re.sub(r"[\\/*?:\[\]]", " ", (sheet_name or "Report").strip())[:31] or "Report"
+
+    row_index = 1
+    if title.strip():
+        sheet.cell(row=row_index, column=1, value=title.strip()).font = _TITLE_FONT
+        sheet.merge_cells(start_row=row_index, start_column=1, end_row=row_index, end_column=width)
+        row_index += 1
+
+    header_row = None
+    if headers:
+        header_row = row_index
+        for col, name in enumerate(headers, start=1):
+            cell = sheet.cell(row=row_index, column=col, value=name)
+            cell.font = _HEADER_FONT
+            cell.fill = _HEADER_FILL
+            cell.alignment = Alignment(horizontal="left", vertical="center")
+        row_index += 1
+
+    for row in data:
+        for col, value in enumerate(row, start=1):
+            sheet.cell(row=row_index, column=col, value=value)
+        row_index += 1
+
+    for col in range(1, width + 1):
+        longest = len(headers[col - 1]) if col <= len(headers) else 0
+        for row in data:
+            if col <= len(row):
+                longest = max(longest, len(row[col - 1]))
+        sheet.column_dimensions[get_column_letter(col)].width = min(60, max(12, longest + 2))
+
+    if header_row is not None and data:
+        sheet.freeze_panes = sheet.cell(row=header_row + 1, column=1)
+        sheet.auto_filter.ref = (
+            f"A{header_row}:{get_column_letter(width)}{header_row + len(data)}"
+        )
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    workbook.save(path)
+    return path
+
+
+def build_document(
+    path: Path,
+    title: str = "",
+    sections: Sequence[dict[str, Any]] | None = None,
+    columns: Sequence[str] | None = None,
+    rows: Sequence[Sequence[Any]] | None = None,
+) -> Path:
+    """Write a .docx with an optional heading/body section list and one table."""
+    document = Document()
+    heading = (title or "VETHI AI Report").strip()
+    document.add_heading(heading, level=1)
+    document.add_paragraph(f"Generated by VETHI AI on {datetime.now():%Y-%m-%d %H:%M}").runs[0].font.size = Pt(9)
+
+    for section in sections or []:
+        if not isinstance(section, dict):
+            continue
+        name = str(section.get("heading") or "").strip()
+        body = str(section.get("body") or "").strip()
+        if name:
+            document.add_heading(name, level=2)
+        for line in body.splitlines():
+            if line.strip():
+                document.add_paragraph(line.strip())
+
+    data = _clean_rows(rows)
+    headers = [str(c) for c in (columns or [])]
+    if headers or data:
+        width = _column_count(headers, data)
+        table = document.add_table(rows=0, cols=width)
+        table.style = "Light Grid Accent 1"
+        if headers:
+            cells = table.add_row().cells
+            for col, name in enumerate(headers):
+                cells[col].text = name
+        for row in data:
+            cells = table.add_row().cells
+            for col in range(width):
+                cells[col].text = row[col] if col < len(row) else ""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    document.save(path)
+    return path
+
+
+def compile_deliverable(
+    kind: str,
+    filename: str = "",
+    title: str = "",
+    columns: Sequence[str] | None = None,
+    rows: Sequence[Sequence[Any]] | None = None,
+    sections: Sequence[dict[str, Any]] | None = None,
+    out_dir: Path | str | None = None,
+) -> Path:
+    """Build the requested deliverable and return its path."""
+    resolved = normalize_kind(kind)
+    path = output_path(filename, resolved, out_dir=out_dir)
+    if resolved == "xlsx":
+        return build_workbook(path, title=title, columns=columns, rows=rows)
+    return build_document(path, title=title, sections=sections, columns=columns, rows=rows)

@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import urllib.parse
 import urllib.request
@@ -27,6 +28,7 @@ import app_connectors
 import app_registry
 import brain
 import config
+import deliverables
 import google_workspace
 import tools
 from memory_store import MemoryStore
@@ -61,6 +63,101 @@ _DEFAULT_ALLOWED_TYPING_APPS = [
 
 _SENSITIVE_WINDOW_KEYWORDS = (".env", "keys.txt", "credentials.json", "token.json", "password", "1password", "bitwarden")
 _SENSITIVE_FILE_NAMES = {".env", "keys.txt", "credentials.json", "token.json"}
+
+_ALLOWED_KEYS: set[str] = (
+    {"ctrl", "alt", "shift", "win", "enter", "tab", "esc", "space", "backspace", "delete",
+     "up", "down", "left", "right", "home", "end", "pageup", "pagedown", "insert"}
+    | {f"f{n}" for n in range(1, 13)}
+    | set("abcdefghijklmnopqrstuvwxyz")
+    | set("0123456789")
+)
+
+
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+class UserActivityMonitor:
+    """Detect real user input so a running agent can yield immediately.
+
+    Cursor movement or Escape counts as "the user took over". Input our own
+    automation produces is ignored for a short cooldown after each tool call.
+    No-ops on non-Windows platforms.
+    """
+
+    def __init__(self, move_threshold: int = 25, automation_cooldown: float = 0.9) -> None:
+        self.move_threshold = int(move_threshold)
+        self.automation_cooldown = float(automation_cooldown)
+        self._user32 = ctypes.windll.user32 if sys.platform == "win32" else None
+        self._baseline: tuple[int, int] | None = None
+        self._ignore_until = 0.0
+
+    def mark_automation(self, seconds: float | None = None) -> None:
+        cooldown = self.automation_cooldown if seconds is None else float(seconds)
+        self._ignore_until = time.monotonic() + cooldown
+
+    def snapshot(self) -> None:
+        self._baseline = self._cursor()
+
+    def _cursor(self) -> tuple[int, int] | None:
+        if self._user32 is None:
+            return None
+        try:
+            point = _POINT()
+            if not self._user32.GetCursorPos(ctypes.byref(point)):
+                return None
+            return int(point.x), int(point.y)
+        except Exception:
+            return None
+
+    def _escape_pressed(self) -> bool:
+        if self._user32 is None:
+            return False
+        try:
+            return bool(self._user32.GetAsyncKeyState(0x1B) & 0x8000)
+        except Exception:
+            return False
+
+    def user_active(self) -> bool:
+        if time.monotonic() < self._ignore_until:
+            return False
+        position = self._cursor()
+        if position is None:
+            return False
+        if self._baseline is None:
+            self._baseline = position
+            return False
+        moved = abs(position[0] - self._baseline[0]) + abs(position[1] - self._baseline[1])
+        if moved >= self.move_threshold:
+            self._baseline = position
+            return True
+        return self._escape_pressed()
+
+
+activity = UserActivityMonitor()
+
+
+def describe_environment(include_screen: bool = True) -> str:
+    """Local OBSERVE snapshot: clock, active window, open windows, screen size."""
+    parts = [f"[OBSERVE] {datetime.now():%Y-%m-%d %H:%M:%S} ({datetime.now():%A})"]
+    try:
+        active = gw.getActiveWindow()
+        title = (getattr(active, "title", "") or "").strip() if active else ""
+        parts.append(f"active window: {title or 'unknown'}")
+    except Exception as exc:
+        parts.append(f"active window: unavailable ({exc})")
+    try:
+        titles = [t.strip() for t in gw.getAllTitles() if t and t.strip()]
+        parts.append("open windows: " + (", ".join(titles[:8]) if titles else "none"))
+    except Exception:
+        pass
+    if include_screen:
+        try:
+            width, height = pyautogui.size()
+            parts.append(f"screen: {width}x{height}")
+        except Exception:
+            pass
+    return "\n".join(parts)
 
 
 def _get_url_map() -> dict[str, str]:
@@ -216,6 +313,31 @@ def focus_window(query: str) -> str:
     if win is not None:
         return f"Switched to {getattr(win, 'title', clean)}."
     return f"I couldn't find an open window matching '{clean}'."
+
+
+def maximize_window(title: str = "") -> str:
+    """Maximize the window matching title, else the active window."""
+    clean = (title or "").strip()
+    win = _wait_for_window(clean, timeout=0.8, interval=0.1) if clean else None
+    if win is None:
+        try:
+            win = gw.getActiveWindow()
+        except Exception as exc:
+            logger.warning("getActiveWindow failed: %s", exc)
+            win = None
+    if win is None:
+        return "There is no window to maximize."
+
+    try:
+        if getattr(win, "isMinimized", False):
+            win.restore()
+        win.maximize()
+        win.activate()
+        label = (getattr(win, "title", "") or clean or "the active window").strip()
+        return f"Maximized {label}."
+    except Exception as exc:
+        logger.error("Maximize failed: %s", exc)
+        return "Sorry, I could not maximize that window."
 
 
 def web_search(query: str, engine: str = "google") -> str:
@@ -487,6 +609,33 @@ def type_text_in_active_app(text: str, press_enter: bool = False) -> str:
         return "Sorry, I could not type into that app."
 
 
+def press_keys_in_active_app(keys: str) -> str:
+    """Send a whitelisted key combination to the active allowlisted window."""
+    combo = [part.strip().lower() for part in re.split(r"[+\s]+", keys or "") if part.strip()]
+    if not combo:
+        return "Which keys should I press?"
+    unknown = [key for key in combo if key not in _ALLOWED_KEYS]
+    if unknown:
+        return f"I won't send the key(s) {', '.join(unknown)}."
+
+    try:
+        win = gw.getActiveWindow()
+    except Exception as exc:
+        logger.error("getActiveWindow failed: %s", exc)
+        return "I couldn't verify the active window."
+
+    title = (getattr(win, "title", "") or "") if win else ""
+    if not is_typing_allowed_in_window(title):
+        return f"Key presses are blocked for safety in '{title or 'unknown window'}'. Switch to an allowed app first."
+
+    try:
+        pyautogui.hotkey(*combo)
+        return f"Pressed {'+'.join(combo)} in {title}."
+    except Exception as exc:
+        logger.error("Key press failed: %s", exc)
+        return "Sorry, I could not send those keys."
+
+
 def whatsapp_action(
     target: str,
     message: str,
@@ -611,6 +760,87 @@ def draft_gmail(target: str, message: str) -> str:
         body = subject
 
     return google_workspace.create_gmail_draft(to_addr, subject, body)
+
+
+def delete_file_safe(path: str) -> str:
+    """Delete one file, only inside the safe search folders. Callers must confirm first."""
+    raw = (path or "").strip()
+    if not raw:
+        return "Which file should I delete?"
+
+    candidate = Path(os.path.expandvars(os.path.expanduser(raw)))
+    if not candidate.exists():
+        return f"I couldn't find '{raw}'."
+    if _is_sensitive_path(candidate):
+        return "That file is protected, so I won't delete it."
+
+    search_dirs = [Path(directory).resolve() for directory in getattr(config, "SAFE_SEARCH_DIRS", [])]
+    if not search_dirs:
+        return "No safe folders are configured, so I won't delete anything."
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        resolved = candidate
+    if not any(str(resolved).startswith(str(directory) + os.sep) for directory in search_dirs):
+        return "I only delete files inside Desktop, Documents or Downloads."
+
+    if not resolved.is_file():
+        return "I only delete single files, not folders."
+
+    try:
+        resolved.unlink()
+        return f"Deleted {resolved.name}."
+    except OSError as exc:
+        logger.error("Delete failed for %s: %s", resolved, exc)
+        return f"Sorry, I could not delete {resolved.name}."
+
+
+def open_in_foreground(path: Path) -> str:
+    """Open a file with its default app, then bring that window to the front."""
+    try:
+        os.startfile(str(path))  # type: ignore[attr-defined]
+    except Exception as exc:
+        logger.error("Could not open %s: %s", path, exc)
+        return "I saved it, but could not open it automatically."
+
+    win = _wait_for_window(path.stem[:24], timeout=8.0, interval=0.2)
+    if win is None:
+        return "It should be open in front of you now."
+    try:
+        if getattr(win, "isMinimized", False):
+            win.restore()
+        win.maximize()
+        win.activate()
+    except Exception as exc:
+        logger.warning("Could not maximize %s: %s", path.name, exc)
+    return "It is open in the foreground."
+
+
+def compile_deliverable(
+    kind: str,
+    filename: str = "",
+    title: str = "",
+    columns: list[str] | None = None,
+    rows: list[list[Any]] | None = None,
+    sections: list[dict[str, Any]] | None = None,
+) -> str:
+    """Build an .xlsx/.docx deliverable from verified data and open it in front."""
+    try:
+        path = deliverables.compile_deliverable(
+            kind,
+            filename=filename,
+            title=title,
+            columns=columns,
+            rows=rows,
+            sections=sections,
+        )
+    except ValueError as exc:
+        return str(exc)
+    except Exception as exc:
+        logger.error("Deliverable build failed: %s", exc)
+        return "Sorry, I could not build that file."
+
+    return f"Saved {path.name} in {path.parent}. {open_in_foreground(path)}"
 
 
 def _get_volume_interface():

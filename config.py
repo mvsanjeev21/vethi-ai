@@ -27,6 +27,11 @@ def _env_int_optional(name: str) -> int | None:
     return None
 
 
+def _env_int(name: str, default: int) -> int:
+    value = _env_int_optional(name)
+    return default if value is None else value
+
+
 ASSISTANT_NAME: str = "VETHI AI"
 WAKE_WORDS: list[str] = [
     "hey vedhi ai",
@@ -131,6 +136,11 @@ GEMINI_API_KEY: str = _env("GEMINI_API_KEY")
 GROQ_FAST_MODEL: str = _env("GROQ_FAST_MODEL") or "openai/gpt-oss-20b"
 GROQ_STT_MODEL: str = _env("GROQ_STT_MODEL") or "whisper-large-v3-turbo"
 GEMINI_VISION_MODEL: str = _env("GEMINI_VISION_MODEL") or "gemini-3.5-flash-lite"
+
+# Agent loop (open-ended tool calling). GROQ_FAST_MODEL is reused as the planner.
+AGENT_MODEL: str = _env("AGENT_MODEL") or GROQ_FAST_MODEL
+AGENT_MAX_TURNS: int = _env_int("AGENT_MAX_TURNS", 8)
+AGENT_MAX_CALLS_PER_TURN: int = _env_int("AGENT_MAX_CALLS_PER_TURN", 4)
 
 GOOGLE_CREDENTIALS_PATH: Path = BASE_DIR / (
     _env("GOOGLE_CREDENTIALS_FILE") or "credentials.json"

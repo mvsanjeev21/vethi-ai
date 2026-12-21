@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from typing import Callable
@@ -53,6 +54,11 @@ class VethiHUD:
         self._drag_x = 0
         self._drag_y = 0
         self._pulse_step = 0
+        self._pushed: tuple[str, str, float] | None = None
+
+    def push_state(self, state: str, label: str, ttl: float = 4.0) -> None:
+        """Show an agent state immediately; falls back to get_state after ttl."""
+        self._pushed = (state, label, time.monotonic() + float(ttl))
 
     def is_visible(self) -> bool:
         return self._visible and self._root is not None
@@ -207,7 +213,11 @@ class VethiHUD:
                     root.destroy()
                     return
                 try:
-                    state, label = self._get_state()
+                    pushed = self._pushed
+                    if pushed is not None and time.monotonic() < pushed[2]:
+                        state, label = pushed[0], pushed[1]
+                    else:
+                        state, label = self._get_state()
                     c_hi, c_lo = STATE_RING_COLORS.get(state, STATE_RING_COLORS["listening"])
                     self._pulse_step = (self._pulse_step + 1) % 4
                     color = c_hi if self._pulse_step < 2 else c_lo

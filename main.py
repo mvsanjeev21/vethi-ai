@@ -230,6 +230,10 @@ class VethiAssistant:
         self.status_text = "Starting..."
         self.icon: Optional[pystray.Icon] = None
 
+        self.response = brain.ResponseModeController()
+        self._silent = False
+        self._unsubscribe_state = brain.subscribe_state(self._on_agent_state)
+
         self.voice_profile: Any = None
         self.pending_intent: Optional[dict[str, Any]] = None
         self.pending_expires_at: float = 0.0
@@ -256,6 +260,24 @@ class VethiAssistant:
         self.status_text = label
         self._refresh_icon()
 
+    AGENT_STATE_LABELS = {
+        brain.AgentState.LISTENING: ("listening", "Listening"),
+        brain.AgentState.WORKING: ("thinking", "Working..."),
+        brain.AgentState.SCANNING: ("thinking", "Scanning..."),
+        brain.AgentState.DONE: ("listening", "Done"),
+        brain.AgentState.IDLE: ("listening", "Idle"),
+    }
+
+    def _on_agent_state(self, state: Any) -> None:
+        """Overlay/tray callback for the agent loop states."""
+        mapping = self.AGENT_STATE_LABELS.get(state)
+        if mapping is None:
+            return
+        icon_state, label = mapping
+        self._set_state(icon_state, label)
+        if self.hud is not None:
+            self.hud.push_state(icon_state, label)
+
     def _refresh_icon(self) -> None:
         if self.icon is None:
             return
@@ -266,9 +288,12 @@ class VethiAssistant:
         except Exception:
             pass
 
-    def speak(self, text: str) -> None:
+    def speak(self, text: str, force: bool = False) -> None:
         msg = str(text or "").strip()
         if not msg:
+            return
+        if self._silent and not force:
+            log.info("SILENT (no speech): %s", msg)
             return
         spoken = msg if len(msg) <= MAX_SPOKEN_CHARS else msg[: MAX_SPOKEN_CHARS - 3].rsplit(" ", 1)[0] + "... Details are in the log."
         log.info("SPEAK: %s", msg)
@@ -353,6 +378,10 @@ class VethiAssistant:
     def stop(self) -> None:
         self.stop_event.set()
         self.force_listen_event.set()
+        try:
+            self._unsubscribe_state()
+        except Exception:
+            pass
         if self._worker is not None:
             self._worker.join(timeout=2.5)
 
@@ -495,19 +524,30 @@ class VethiAssistant:
         cmd = command_text.strip()
         if not cmd:
             return
+
+        mode, cleaned = self.response.parse(cmd)
+        self._silent = mode is brain.ResponseMode.SILENT
+        command = cleaned or cmd
+
         norm = _normalize_phrase(cmd)
         log.info("COMMAND: %s", cmd)
+        log.info("RESPONSE MODE: %s", mode.value)
         _safe_print(f"[YOU] {cmd}")
+
+        if self.response.cue_only(cmd):
+            self.speak("Silent mode on." if mode is brain.ResponseMode.SILENT else "Response mode back on.")
+            self._set_state("listening", "Listening")
+            return
 
         if any(p in norm for p in PAUSE_PHRASES):
             self.paused = True
             self.pending_intent = None
             self.pending_expires_at = 0.0
-            self.speak("Paused listening. Click Resume from the tray icon whenever you need me.")
+            self.speak("Paused listening. Click Resume from the tray icon whenever you need me.", force=True)
             return
 
         if any(p in norm for p in EXIT_PHRASES):
-            self.speak(f"Closing {APP_TITLE}. Goodbye.")
+            self.speak(f"Closing {APP_TITLE}. Goodbye.", force=True)
             self.stop_event.set()
             if self.icon is not None:
                 try:
@@ -517,24 +557,21 @@ class VethiAssistant:
             return
 
         self._set_state("thinking", "Thinking...")
-        intent_data: Any = None
+
+        shortcut: Any = None
         try:
-            intent_data = brain.try_local_shortcut(cmd)
+            shortcut = brain.try_local_shortcut(command)
         except Exception as exc:
             log.warning("Local shortcut check failed: %s", exc)
 
-        if not isinstance(intent_data, dict) or not intent_data.get("intent"):
-            try:
-                intent_data = brain.parse_intent(cmd, memory_store=memory)
-            except Exception as exc:
-                log.exception("Intent parsing failed: %s", exc)
-                self.speak("Sorry, I could not process that right now.")
-                return
-
-        if not isinstance(intent_data, dict):
-            self.speak("Sorry, I did not understand that command.")
+        if isinstance(shortcut, dict) and shortcut.get("intent"):
+            self._run_shortcut(shortcut, command, memory)
             return
 
+        self._run_agent_command(command, memory)
+
+    def _run_shortcut(self, intent_data: dict[str, Any], cmd: str, memory: MemoryStore) -> None:
+        """Execute a zero-API local shortcut (the fast path)."""
         intent_name = str(intent_data.get("intent", "unknown"))
         log.info("INTENT: %s -> %s", intent_name, {k: v for k, v in intent_data.items() if k != "reply"})
 
@@ -558,6 +595,76 @@ class VethiAssistant:
 
         self._safe_log(memory, cmd, intent_name, reply_str)
         self.speak(reply_str)
+
+    def _run_agent_command(self, cmd: str, memory: MemoryStore) -> None:
+        """Open-ended path: the planner chains tools until the task is really done."""
+        log.info("AGENT: %s", cmd)
+        try:
+            result = brain.run_agent(
+                cmd,
+                confirm_cb=self._voice_confirm,
+                yield_check=self._should_yield,
+                memory_store=memory,
+            )
+        except Exception as exc:
+            log.exception("Agent loop crashed: %s", exc)
+            result = brain.AgentResult("error", "Sorry, I could not run that task.")
+
+        if result.status == "error":
+            log.warning("Agent unavailable (%s); falling back to single-shot routing.", result.summary)
+            self._run_single_shot(cmd, memory)
+            return
+
+        if result.status == "yielded":
+            log.info("Agent yielded after %s turn(s).", result.turns)
+            self._safe_log(memory, cmd, "agent_yielded", "Stopped by user.")
+            self._set_state("listening", "Listening")
+            self.speak("Stopped.")
+            return
+
+        log.info("AGENT %s after %s turn(s): %s", result.status, result.turns, result.transcript)
+        self._safe_log(memory, cmd, f"agent_{result.status}", result.summary)
+        self.speak(result.summary)
+        self._set_state("listening", "Listening")
+
+    def _run_single_shot(self, cmd: str, memory: MemoryStore) -> None:
+        """Legacy fixed-intent path, used only when tool calling is unavailable."""
+        try:
+            intent_data = brain.parse_intent(cmd, memory_store=memory)
+        except Exception as exc:
+            log.exception("Intent parsing failed: %s", exc)
+            self.speak("Sorry, I could not process that right now.")
+            return
+        if not isinstance(intent_data, dict) or not intent_data.get("intent"):
+            self.speak("Sorry, I did not understand that command.")
+            return
+        self._run_shortcut(intent_data, cmd, memory)
+
+    def _voice_confirm(self, prompt: str) -> bool:
+        """Speak a safety question and listen for a yes/no answer."""
+        self.speak(prompt, force=True)
+        self._set_state("confirm", "Waiting for yes/no")
+        try:
+            audio = self._record_once()
+        except Exception as exc:
+            log.warning("Confirmation capture failed: %s", exc)
+            return False
+        if not _has_audio(audio) or not self._verify_owner(audio):
+            return False
+        self._set_state("thinking", "Transcribing...")
+        try:
+            transcript = str(voice_engine.transcribe_audio(audio) or "").strip()
+        except Exception as exc:
+            log.warning("Confirmation transcription failed: %s", exc)
+            return False
+        log.info("CONFIRM HEARD: %s", transcript)
+        return _classify_confirmation(transcript) == "yes"
+
+    def _should_yield(self) -> bool:
+        """True when the user asked to stop or took over the mouse/keyboard."""
+        if self.stop_event.is_set() or self.paused:
+            return True
+        return actions.activity.user_active()
 
     def _run_loop(self) -> None:
         self._load_voice_profile()

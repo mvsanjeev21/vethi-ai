@@ -35,6 +35,7 @@ IMPORT_NAMES = {
     "pywin32": "pythoncom",
     "pypdf": "pypdf",
     "python-docx": "docx",
+    "openpyxl": "openpyxl",
     "google-api-python-client": "googleapiclient",
     "google-auth-httplib2": "google_auth_httplib2",
     "google-auth-oauthlib": "google_auth_oauthlib",

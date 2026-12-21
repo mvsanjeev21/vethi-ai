@@ -1,13 +1,15 @@
-"""AI brain, intent routing, screen vision, document and clipboard intelligence for Vedhi AI."""
+"""AI brain for VETHI AI: intent routing, screen vision, documents, clipboard and the agent loop."""
 
 from __future__ import annotations
 
 import io
 import json
 import re
+from dataclasses import dataclass, field
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import mss
 import pyperclip
@@ -18,6 +20,7 @@ from groq import Groq
 from PIL import Image
 from pypdf import PdfReader
 
+import agent_tools
 import config
 from memory_store import MemoryStore
 
@@ -144,14 +147,21 @@ def _check_not_sensitive(file_path: Path) -> None:
         raise PermissionError(f"Access to sensitive file '{file_path.name}' is blocked.")
 
 
-def _gemini_generate(contents: Any) -> str:
+def _gemini_generate(contents: Any, thinking: str = "minimal") -> str:
+    """Run one Gemini call.
+
+    thinking="minimal" for single-shot quick checks, "medium" when the model has
+    to reason across several steps of a visual verification. No sampling
+    parameters are sent: gemini-3.5-flash-lite rejects custom temperature/top_p/
+    top_k and frequency/presence penalties.
+    """
     if not config.GEMINI_API_KEY or not config.is_key_configured(config.GEMINI_API_KEY):
         return "Gemini API key is not configured in .env."
     try:
         client = genai.Client(api_key=config.GEMINI_API_KEY)
-        thinking_level = getattr(getattr(types, "ThinkingLevel", None), "MINIMAL", "minimal")
+        level = getattr(getattr(types, "ThinkingLevel", None), str(thinking).upper(), thinking)
         gen_config = types.GenerateContentConfig(
-            thinking_config=types.ThinkingConfig(thinking_level=thinking_level)
+            thinking_config=types.ThinkingConfig(thinking_level=level)
         )
         response = client.models.generate_content(
             model=config.GEMINI_VISION_MODEL,
@@ -649,7 +659,37 @@ def analyze_screen(
         types.Part.from_bytes(data=png_bytes, mime_type="image/png"),
         question,
     ]
-    return _gemini_generate(contents)
+    return _gemini_generate(contents, thinking="minimal")
+
+
+def verify_screen(expectation: str) -> str:
+    """Check that an action actually produced the expected result on screen.
+
+    Uses medium thinking because the model has to reason over several visual
+    details (window title, content, dialogs) rather than answer one quick
+    question.
+    """
+    goal = (expectation or "").strip()
+    if not goal:
+        return "Tell me what I should verify on screen."
+    try:
+        png_bytes = capture_screen_bytes()
+    except Exception as exc:
+        logger.error("Screen capture failed: %s", exc)
+        return "Sorry, I could not capture the screen."
+
+    contents = [
+        types.Part.from_bytes(data=png_bytes, mime_type="image/png"),
+        (
+            "You are verifying the result of a desktop action. Expected outcome: "
+            f"{goal}\n"
+            "Look at the screenshot and answer in at most three short lines: "
+            "1) is the expected outcome visible (yes/no), "
+            "2) the evidence you see, "
+            "3) the single next step if it is not visible yet."
+        ),
+    ]
+    return _gemini_generate(contents, thinking="medium")
 
 
 def read_document_text(file_path: Path | str) -> str:
@@ -738,3 +778,371 @@ def analyze_clipboard(instruction: str = "Summarize this concisely.") -> str:
             logger.warning("Groq clipboard analysis failed, falling back to Gemini: %s", exc)
 
     return _gemini_generate(f"{instruction}\n\nClipboard text:\n{clipped}")
+
+
+# ---------------------------------------------------------------------------
+# Response modes (REPLY vs SILENT)
+# ---------------------------------------------------------------------------
+
+class ResponseMode(str, Enum):
+    """How the assistant should respond to one command."""
+
+    REPLY = "REPLY"
+    SILENT = "SILENT"
+
+
+_SILENT_CUES: tuple[str, ...] = (
+    "no need response",
+    "no need for a response",
+    "no need to respond",
+    "no response needed",
+    "no reply needed",
+    "no reply",
+    "don't respond",
+    "dont respond",
+    "do not respond",
+    "don't reply",
+    "dont reply",
+    "do not reply",
+    "don't say anything",
+    "dont say anything",
+    "stay silent",
+    "stay quiet",
+    "silently",
+    "just do it",
+    "no talking",
+)
+
+_REPLY_CUES: tuple[str, ...] = (
+    "reply back",
+    "respond back",
+    "reply to me",
+    "answer me",
+    "tell me",
+    "let me know",
+    "say it out loud",
+    "speak the result",
+)
+
+_STICKY_SILENT_CUES: tuple[str, ...] = (
+    "keep silent mode on",
+    "keep silent mode",
+    "stay silent from now",
+    "always stay silent",
+    "silent mode on",
+    "turn silent mode on",
+    "enable silent mode",
+)
+
+_STICKY_REPLY_CUES: tuple[str, ...] = (
+    "turn response back on",
+    "turn responses back on",
+    "response back on",
+    "turn silent mode off",
+    "disable silent mode",
+    "reply mode on",
+    "normal mode on",
+    "speak again",
+)
+
+_ALL_MODE_CUES: tuple[str, ...] = tuple(
+    sorted(
+        set(_SILENT_CUES + _REPLY_CUES + _STICKY_SILENT_CUES + _STICKY_REPLY_CUES),
+        key=len,
+        reverse=True,
+    )
+)
+
+
+class ResponseModeController:
+    """Decide per command whether to speak, and remember sticky silent toggles."""
+
+    def __init__(self) -> None:
+        self.sticky: ResponseMode | None = None
+        self.mode: ResponseMode = ResponseMode.REPLY
+
+    @staticmethod
+    def _strip_cues_raw(text: str) -> str:
+        cleaned = str(text or "")
+        for cue in _ALL_MODE_CUES:
+            cleaned = re.sub(re.escape(cue), " ", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,.;:-")
+        return re.sub(r"\b(and|then|please)\s*$", "", cleaned, flags=re.IGNORECASE).strip(" ,.;:-")
+
+    def strip_cues(self, text: str) -> str:
+        """Remove mode cues; keeps the original text when nothing else is left."""
+        return self._strip_cues_raw(text) or str(text or "").strip()
+
+    def cue_only(self, text: str) -> bool:
+        """True when the utterance is only a mode toggle, not a task."""
+        return not self._strip_cues_raw(text)
+
+    def parse(self, text: str) -> tuple[ResponseMode, str]:
+        """Return the effective mode for this command plus the command without cues."""
+        raw = str(text or "").strip()
+        low = raw.lower()
+        mode = self.sticky or ResponseMode.REPLY
+
+        if any(cue in low for cue in _STICKY_SILENT_CUES):
+            self.sticky = ResponseMode.SILENT
+            mode = ResponseMode.SILENT
+        elif any(cue in low for cue in _STICKY_REPLY_CUES):
+            self.sticky = ResponseMode.REPLY
+            mode = ResponseMode.REPLY
+
+        if any(cue in low for cue in _SILENT_CUES):
+            mode = ResponseMode.SILENT
+        elif any(cue in low for cue in _REPLY_CUES):
+            mode = ResponseMode.REPLY
+        elif raw.endswith("?"):
+            mode = ResponseMode.REPLY
+
+        self.mode = mode
+        return mode, self.strip_cues(raw)
+
+
+# ---------------------------------------------------------------------------
+# Agent loop: OBSERVE -> ACT -> VERIFY -> ADVANCE
+# ---------------------------------------------------------------------------
+
+class AgentState(str, Enum):
+    """States emitted to the overlay so it can follow the agent."""
+
+    LISTENING = "LISTENING"
+    WORKING = "WORKING"
+    SCANNING = "SCANNING"
+    DONE = "DONE"
+    IDLE = "IDLE"
+
+
+_STATE_SUBSCRIBERS: list[Callable[[AgentState], None]] = []
+
+
+def subscribe_state(callback: Callable[[AgentState], None]) -> Callable[[], None]:
+    """Register an overlay/UI callback. Returns an unsubscribe function."""
+    if callback not in _STATE_SUBSCRIBERS:
+        _STATE_SUBSCRIBERS.append(callback)
+
+    def unsubscribe() -> None:
+        if callback in _STATE_SUBSCRIBERS:
+            _STATE_SUBSCRIBERS.remove(callback)
+
+    return unsubscribe
+
+
+def _emit_state(state: AgentState) -> None:
+    for callback in list(_STATE_SUBSCRIBERS):
+        try:
+            callback(state)
+        except Exception as exc:  # a broken overlay must never break a task
+            logger.warning("Agent state callback failed: %s", exc)
+
+
+@dataclass
+class AgentResult:
+    """Outcome of one run_agent() call."""
+
+    status: str
+    summary: str
+    turns: int = 0
+    transcript: list[tuple[str, str]] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "done"
+
+
+_AGENT_SYSTEM_PROMPT = """You are VETHI AI, an autonomous Windows 11 desktop operator.
+You control the user's laptop through tools and you keep working until the task is really done.
+
+Work in four phases, every turn:
+1. OBSERVE - read the observation lines ([OBSERVE] ...) and tool results. Never assume the screen state.
+2. ACT - call the smallest set of tools that moves the task forward.
+3. VERIFY - after acting, use the observation or the verify_screen tool to check the result really happened.
+4. ADVANCE - if the result is not there, fix it; if it is, finish the task.
+
+Rules:
+- The newest instruction wins. If the user corrects themselves mid-sentence or a later instruction contradicts an earlier step, drop the old plan and follow the newest instruction.
+- Prefer chaining: open the app, focus it, type, then verify. Never claim success without evidence from a tool result or a screen check.
+- Read-only by default on accounts, dashboards and settings. Do not change settings, publish, post, pay, or delete anything unless the user explicitly asked; the runtime will ask them to confirm those actions.
+- If a critical target is missing (no such contact, no such file, app not installed), stop and use finish() to ask one short question instead of guessing.
+- Never narrate your steps. The runtime speaks only your finish() summary.
+- finish() summary must be ONE short natural sentence describing the finished result, e.g. "Your sales spreadsheet is open on screen."
+- If the user asked for silence, the runtime suppresses that sentence; do not mention silence yourself.
+"""
+
+
+def _agent_model() -> str:
+    return str(getattr(config, "AGENT_MODEL", "") or config.GROQ_FAST_MODEL)
+
+
+def _create_agent_completion(client: Any, messages: list[dict[str, Any]]) -> Any:
+    """Call Groq with native tool calling and medium reasoning effort."""
+    kwargs: dict[str, Any] = {
+        "model": _agent_model(),
+        "messages": messages,
+        "tools": agent_tools.TOOL_SPECS,
+        "tool_choice": "auto",
+    }
+    try:
+        return client.chat.completions.create(**kwargs, reasoning_effort="medium")
+    except TypeError:  # older groq SDK without reasoning_effort
+        logger.warning("Groq SDK rejected reasoning_effort; retrying without it.")
+        return client.chat.completions.create(**kwargs)
+
+
+def _assistant_message(content: str, tool_calls: list[Any]) -> dict[str, Any]:
+    """Normalize a Groq assistant turn into a plain dict we can append to history."""
+    payload: dict[str, Any] = {"role": "assistant", "content": content or ""}
+    if tool_calls:
+        payload["tool_calls"] = [
+            {
+                "id": str(getattr(call, "id", "") or f"call_{index}"),
+                "type": "function",
+                "function": {
+                    "name": str(getattr(getattr(call, "function", None), "name", "") or ""),
+                    "arguments": str(getattr(getattr(call, "function", None), "arguments", "") or "{}"),
+                },
+            }
+            for index, call in enumerate(tool_calls)
+        ]
+    return payload
+
+
+def _parse_tool_arguments(raw_arguments: Any) -> dict[str, Any]:
+    if isinstance(raw_arguments, dict):
+        return dict(raw_arguments)
+    text = str(raw_arguments or "").strip() or "{}"
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        logger.warning("Planner sent invalid JSON arguments: %s", text[:200])
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _yield_requested(yield_check: Callable[[], bool] | None) -> bool:
+    if yield_check is None:
+        return False
+    try:
+        return bool(yield_check())
+    except Exception as exc:
+        logger.warning("Yield check failed: %s", exc)
+        return False
+
+
+def run_agent(
+    goal: str,
+    *,
+    max_turns: int = 8,
+    confirm_cb: Callable[[str], bool] | None = None,
+    yield_check: Callable[[], bool] | None = None,
+    memory_store: MemoryStore | None = None,
+    max_calls_per_turn: int = 4,
+) -> AgentResult:
+    """Plan and execute an open-ended desktop task with Groq native tool calling.
+
+    confirm_cb(prompt) -> bool is called for actions that need user approval;
+    yield_check() -> bool lets the caller stop the loop (stop word, pause, or
+    real mouse/keyboard activity).
+    """
+    text = str(goal or "").strip()
+    if not text:
+        return AgentResult("error", "I didn't catch a command.")
+    if not config.GROQ_API_KEY or not config.is_key_configured(config.GROQ_API_KEY):
+        return AgentResult("error", "Groq API key is not configured in .env.")
+
+    turns_allowed = max(1, int(max_turns))
+    transcript: list[tuple[str, str]] = []
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": _AGENT_SYSTEM_PROMPT + "\n" + agent_tools.observe_environment()},
+        {"role": "user", "content": text},
+    ]
+
+    try:
+        client = _get_groq_client()
+    except Exception as exc:
+        logger.error("Groq client unavailable: %s", exc)
+        return AgentResult("error", "I can't reach the planner right now.")
+
+    _emit_state(AgentState.WORKING)
+    for turn in range(1, turns_allowed + 1):
+        if _yield_requested(yield_check):
+            _emit_state(AgentState.IDLE)
+            return AgentResult("yielded", "Stopped.", turn - 1, transcript)
+
+        try:
+            completion = _create_agent_completion(client, messages)
+        except Exception as exc:
+            logger.error("Agent planning call failed: %s", exc)
+            _emit_state(AgentState.IDLE)
+            return AgentResult("error", "Sorry, I couldn't plan that task.", turn - 1, transcript)
+
+        try:
+            message = completion.choices[0].message
+        except (AttributeError, IndexError, TypeError):
+            logger.error("Unexpected planner response: %r", completion)
+            _emit_state(AgentState.IDLE)
+            return AgentResult("error", "Sorry, I got an unexpected planning response.", turn - 1, transcript)
+
+        calls = list(getattr(message, "tool_calls", None) or [])
+        content = str(getattr(message, "content", "") or "").strip()
+
+        if not calls:
+            _emit_state(AgentState.DONE)
+            return AgentResult("done", content or "Done.", turn, transcript)
+
+        messages.append(_assistant_message(content, calls))
+
+        for call in calls[: max(1, int(max_calls_per_turn))]:
+            if _yield_requested(yield_check):
+                _emit_state(AgentState.IDLE)
+                return AgentResult("yielded", "Stopped.", turn, transcript)
+
+            name = str(getattr(getattr(call, "function", None), "name", "") or "").strip()
+            call_id = str(getattr(call, "id", "") or f"call_{turn}")
+            arguments = _parse_tool_arguments(getattr(getattr(call, "function", None), "arguments", "{}"))
+
+            if name == "finish":
+                summary = str(arguments.get("summary") or content or "Done.").strip()
+                _emit_state(AgentState.DONE)
+                return AgentResult("done", summary, turn, transcript)
+
+            question = agent_tools.needs_confirmation(name, arguments)
+            if question:
+                _emit_state(AgentState.LISTENING)
+                approved = False
+                if confirm_cb is not None:
+                    try:
+                        approved = bool(confirm_cb(question))
+                    except Exception as exc:
+                        logger.warning("Confirmation callback failed: %s", exc)
+                        approved = False
+                _emit_state(AgentState.WORKING)
+                if not approved:
+                    observation = (
+                        "The user did not approve this action. Do not retry it; "
+                        "pick a safer approach or finish and say what you need."
+                    )
+                    transcript.append((name, observation))
+                    messages.append({"role": "tool", "tool_call_id": call_id, "content": observation})
+                    continue
+
+            _emit_state(AgentState.SCANNING if agent_tools.is_observation_tool(name) else AgentState.WORKING)
+            result = agent_tools.dispatch(name, arguments, memory_store=memory_store)
+            transcript.append((name, result))
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": agent_tools.format_tool_result(name, result),
+                }
+            )
+
+    _emit_state(AgentState.DONE)
+    return AgentResult(
+        "max_turns",
+        "I stopped after several steps; the last result is on screen.",
+        turns_allowed,
+        transcript,
+    )

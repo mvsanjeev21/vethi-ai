@@ -63,6 +63,27 @@ pause/resume, app index refresh and the Google connection.
 - **Health check** - `.\venv\Scripts\python.exe check_foundation.py` prints a PASS/WARN/FAIL
   table for dependencies, keys, microphone and screen capture.
 
+## Agent mode
+
+Simple commands (time, timers, volume, brightness, pause/stop) are answered by the local
+router in `brain.try_local_shortcut()` with zero API calls. Anything else goes to the
+agent loop, which plans with Groq native tool calling (`openai/gpt-oss-20b`,
+`reasoning_effort="medium"`) and repeats OBSERVE -> ACT -> VERIFY -> ADVANCE until the
+task is done or `AGENT_MAX_TURNS` (default 8) runs out.
+
+- Tools cover app launching, window focus/maximize, safe typing and key presses, file
+  search, screen inspection (`inspect_screen` = quick, `verify_screen` = multi-step
+  Gemini check), Gmail/Calendar, and `compile_deliverable`, which writes a styled
+  `.xlsx` (openpyxl) or `.docx` and leaves it open in the foreground.
+- Destructive steps (deleting a file, sending a WhatsApp message) pause the loop and ask
+  you out loud before they run. Everything else is read-only by default.
+- Say "stop", press Escape or move the mouse and the loop yields immediately.
+- Reply mode: one short sentence after the result is on screen, never step narration.
+  Add "no need response" / "stay silent" / "just do it" for a silent run, or
+  "keep silent mode on" / "turn response back on" to make silence sticky.
+- The loop emits LISTENING, WORKING, SCANNING, DONE and IDLE to the overlay through
+  `brain.subscribe_state()`.
+
 ## Privacy defaults
 
 WhatsApp messages are drafted, never auto-sent, until you change
@@ -70,6 +91,14 @@ WhatsApp messages are drafted, never auto-sent, until you change
 numbers stay in the local SQLite database and are not sent to any model.
 
 ## Tests
+
+Cross-platform unit tests (no keys, no microphone, no Windows): `test_agent.py` mocks the
+Groq planner and Gemini client and covers tool dispatch, confirmations, yielding, state
+callbacks, REPLY/SILENT parsing and the .xlsx/.docx builders.
+
+```
+python -m unittest test_agent -v
+```
 
 Offline scripts: `test_brain.py`, `test_actions.py`, `test_upgrades.py`, `test_voice.py`.
 They need Windows, a microphone, a populated Start Menu and a live `.env`, so run them on
