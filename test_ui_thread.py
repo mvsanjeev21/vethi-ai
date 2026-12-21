@@ -1,0 +1,200 @@
+"""Tests for the single-root UI dispatcher (ui_thread.py).
+
+The real dispatcher needs a display, so these tests drive it with a fake tkinter
+module: one fake root, an after() queue and a mainloop that runs the callbacks.
+That exercises the actual threading, ordering, exception isolation and shutdown
+logic without opening a window.
+
+    python -m unittest test_ui_thread -v
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+import test_support  # noqa: F401  (headless stubs before the app imports)
+
+import ui_thread as ui
+
+
+class FakeRoot:
+    def __init__(self) -> None:
+        self.after_calls: list = []
+        self.destroyed = False
+        self.quitting = False
+        self.withdrawn = False
+        self.titles: list[str] = []
+
+    def withdraw(self) -> None:
+        self.withdrawn = True
+
+    def title(self, text: str) -> None:
+        self.titles.append(text)
+
+    def after(self, _ms: int, callback) -> None:
+        self.after_calls.append(callback)
+
+    def quit(self) -> None:
+        self.quitting = True
+
+    def destroy(self) -> None:
+        self.destroyed = True
+
+    def mainloop(self) -> None:
+        deadline = time.monotonic() + 10.0
+        while not self.destroyed and time.monotonic() < deadline:
+            if self.after_calls:
+                self.after_calls.pop(0)()
+            else:
+                time.sleep(0.001)
+            if self.quitting and not self.after_calls:
+                break
+
+
+class FakeTk:
+    """Stand-in for the tkinter module: records how many roots get created."""
+
+    def __init__(self) -> None:
+        self.roots: list[FakeRoot] = []
+
+    def Tk(self) -> FakeRoot:
+        root = FakeRoot()
+        self.roots.append(root)
+        return root
+
+
+class DispatcherTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fake_tk = FakeTk()
+        self.patcher = patch.object(ui, "tk", self.fake_tk)
+        self.patcher.start()
+        self.addCleanup(self.patcher.stop)
+        self.thread = ui.UiThread()
+        self.addCleanup(self.thread.stop)
+
+    def test_one_root_for_many_tasks(self) -> None:
+        self.assertTrue(self.thread.start())
+        for index in range(25):
+            self.assertTrue(self.thread.post(lambda i=index: i))
+        self.thread.call(lambda: None)
+        self.assertEqual(len(self.fake_tk.roots), 1, "only one Tk root may ever exist")
+        self.assertTrue(self.fake_tk.roots[0].withdrawn, "the root stays hidden")
+
+    def test_tasks_run_in_order_on_one_thread(self) -> None:
+        seen: list[int] = []
+        ids: set[int] = set()
+
+        def record(value: int) -> None:
+            seen.append(value)
+            ids.add(threading.get_ident())
+
+        for index in range(20):
+            self.thread.post(record, index)
+        self.thread.call(lambda: None)
+        self.assertEqual(seen, list(range(20)))
+        self.assertEqual(len(ids), 1, "every task runs on the same UI thread")
+        self.assertNotIn(threading.get_ident(), ids, "the caller thread never runs Tk work")
+
+    def test_call_returns_the_result(self) -> None:
+        self.assertEqual(self.thread.call(lambda: "done"), "done")
+        self.assertEqual(self.thread.call(lambda a, b: a + b, 2, 3), 5)
+
+    def test_call_from_the_ui_thread_runs_inline(self) -> None:
+        box: dict = {}
+
+        def on_ui() -> None:
+            box["value"] = self.thread.call(lambda: "inline")
+
+        self.thread.post(on_ui)
+        self.thread.call(lambda: None)
+        self.assertEqual(box.get("value"), "inline")
+
+    def test_a_failing_task_does_not_stop_the_queue(self) -> None:
+        done: list[str] = []
+
+        def boom() -> None:
+            raise RuntimeError("boom")
+
+        self.thread.post(boom)
+        self.thread.post(done.append, "after")
+        self.thread.call(lambda: None)
+        self.assertEqual(done, ["after"])
+        self.assertTrue(self.thread.is_running)
+
+    def test_failed_call_returns_none(self) -> None:
+        def boom() -> None:
+            raise RuntimeError("boom")
+
+        self.assertIsNone(self.thread.call(boom))
+
+    def test_stop_destroys_the_root_and_joins(self) -> None:
+        self.thread.start()
+        root = self.fake_tk.roots[0]
+        self.thread.stop()
+        self.assertFalse(self.thread.is_running)
+        self.assertTrue(root.destroyed)
+        self.assertFalse(threading.active_count() > 1 and any(
+            t.name == "vethi-ui" for t in threading.enumerate()
+        ), "the UI thread must be gone")
+
+    def test_start_is_idempotent(self) -> None:
+        self.assertTrue(self.thread.start())
+        self.assertTrue(self.thread.start())
+        self.assertEqual(len(self.fake_tk.roots), 1)
+
+    def test_stop_prevents_restart(self) -> None:
+        self.thread.start()
+        self.thread.stop()
+        self.assertFalse(self.thread.post(lambda: None), "a stopped dispatcher must stay stopped")
+        self.assertFalse(self.thread.start())
+        self.assertEqual(len(self.fake_tk.roots), 1)
+
+    def test_execute_pending_runs_and_isolates(self) -> None:
+        order: list[int] = []
+        self.thread.post(order.append, 1)
+
+        def boom() -> None:
+            raise ValueError("x")
+
+        self.thread.post(boom)
+        self.thread.post(order.append, 2)
+        self.assertEqual(self.thread.execute_pending(), 3)
+        self.assertEqual(order, [1, 2])
+        self.assertEqual(self.thread.execute_pending(), 0)
+
+    def test_execute_pending_limit(self) -> None:
+        order: list[int] = []
+        for index in range(5):
+            self.thread.post(order.append, index)
+        self.assertEqual(self.thread.execute_pending(limit=2), 2)
+        self.assertEqual(order, [0, 1])
+        self.assertEqual(self.thread.execute_pending(), 3)
+
+
+class HeadlessTests(unittest.TestCase):
+    """With no tkinter at all the dispatcher must be inert, not broken."""
+
+    def setUp(self) -> None:
+        self.patcher = patch.object(ui, "tk", None)
+        self.patcher.start()
+        self.addCleanup(self.patcher.stop)
+        self.thread = ui.UiThread()
+
+    def test_unavailable(self) -> None:
+        self.assertFalse(self.thread.available)
+        self.assertFalse(self.thread.start())
+        self.assertFalse(self.thread.post(lambda: None))
+        self.assertIsNone(self.thread.call(lambda: "x"))
+        self.assertFalse(self.thread.is_running)
+
+    def test_stop_is_safe(self) -> None:
+        self.thread.stop()
+        self.thread.stop()
+        self.assertFalse(self.thread.is_running)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -8,6 +8,8 @@ hardware. Run with:
 
 from __future__ import annotations
 
+import test_support  # noqa: F401  (headless stubs before the app imports)
+
 import json
 import tempfile
 import unittest

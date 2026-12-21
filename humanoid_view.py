@@ -17,6 +17,9 @@ Everything is tkinter Canvas + Pillow. No OpenGL, no shaders, no video files:
 
 The timeline is pure Python (HumanoidTimeline) so it is unit tested without a
 display. On non-Windows or without tkinter the view degrades to a no-op stub.
+
+The window is a ``tk.Toplevel`` on the shared root owned by ui_thread.py, so the
+process keeps exactly one Tk interpreter no matter how many views are open.
 """
 
 from __future__ import annotations
@@ -27,6 +30,8 @@ import random
 import threading
 import time
 from dataclasses import dataclass
+
+import ui_thread as ui
 
 try:  # tkinter can be missing in headless builds
     import tkinter as tk
@@ -247,18 +252,23 @@ class HumanoidView:
     """Thread-safe owner of the humanoid window.
 
     open()/close()/toggle()/set_state() may be called from any thread. All
-    drawing happens on the window's own Tk thread; close() stops the loop,
-    destroys the window and joins the thread, so shutdown never hangs.
+    drawing happens on the shared UI thread; close() destroys the window there
+    and the shared root stays alive for the HUD and overlay.
     """
 
-    available = bool(tk is not None and Image is not None and ImageTk is not None)
+    @property
+    def available(self) -> bool:
+        """Computed per call so a late UI thread (or a test stub) is picked up."""
+        return bool(
+            tk is not None and Image is not None and ImageTk is not None and ui.ui_thread.available
+        )
 
     def __init__(self, on_close=None) -> None:
         self._lock = threading.Lock()
         self._state = IDLE
         self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-        self._root: "tk.Tk | None" = None
+        self._window: "tk.Toplevel | None" = None
+        self._open = False
         self._on_close = on_close
         self._timeline = HumanoidTimeline()
         self._last_tick = time.monotonic()
@@ -281,7 +291,7 @@ class HumanoidView:
     # -- public API ---------------------------------------------------------
     @property
     def is_open(self) -> bool:
-        return bool(self._thread is not None and self._thread.is_alive())
+        return bool(self._open and self._window is not None)
 
     def open(self) -> bool:
         if not self.available:
@@ -292,23 +302,17 @@ class HumanoidView:
         self._stop.clear()
         self._timeline = HumanoidTimeline()
         self._last_tick = time.monotonic()
-        self._thread = threading.Thread(target=self._run, name="vethi-humanoid", daemon=True)
-        self._thread.start()
+        if not ui.ui_thread.post(self._build_window):
+            return False
+        self._open = True
         return True
 
     def close(self, timeout: float = 2.5) -> None:
         self._stop.set()
-        root = self._root
-        if root is not None:
-            try:
-                root.after(0, self._shutdown)
-            except Exception:
-                pass
-        thread = self._thread
-        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-            thread.join(timeout=timeout)
-        self._thread = None
-        self._root = None
+        if ui.ui_thread.available:
+            ui.ui_thread.call(self._destroy_window, timeout=min(timeout, 2.0))
+        self._open = False
+        self._window = None
 
     def toggle(self) -> bool:
         if self.is_open:
@@ -325,58 +329,46 @@ class HumanoidView:
             return self._state
 
     # -- tkinter thread -----------------------------------------------------
-    def _run(self) -> None:
-        try:
-            root = tk.Tk()
-        except Exception as exc:  # pragma: no cover - display dependent
-            logger.warning("Humanoid window unavailable: %s", exc)
-            self._thread = None
+    def _build_window(self) -> None:
+        """Create the humanoid window on the shared root. Runs on the UI thread."""
+        if self._stop.is_set():
             return
-
-        self._root = root
+        root = ui.ui_thread.root
+        if root is None:
+            return
         try:
-            root.withdraw()
-            root.overrideredirect(True)
-            root.configure(bg=INK)
+            window = tk.Toplevel(master=root)
+            self._window = window
+            window.overrideredirect(True)
+            window.configure(bg=INK)
             try:
-                root.attributes("-topmost", True)
+                window.attributes("-topmost", True)
             except Exception:
                 pass
-            self._apply_fullscreen(root, True)
-            canvas = tk.Canvas(root, highlightthickness=0, bd=0, bg=INK)
+            self._apply_fullscreen(window, True)
+            canvas = tk.Canvas(window, highlightthickness=0, bd=0, bg=INK)
             canvas.pack(fill="both", expand=True)
             self._canvas = canvas
-            root.bind("<Escape>", lambda _e: self._request_close())
-            root.bind("<F11>", lambda _e: self._toggle_fullscreen())
-            root.bind("<Double-Button-1>", lambda _e: self._toggle_fullscreen())
+            window.bind("<Escape>", lambda _e: self._request_close())
+            window.bind("<F11>", lambda _e: self._toggle_fullscreen())
+            window.bind("<Double-Button-1>", lambda _e: self._toggle_fullscreen())
+            # A Toplevel starts hidden only if withdrawn; show it explicitly so
+            # the view is actually visible once built.
+            window.deiconify()
             try:
-                root.focus_force()
+                window.focus_force()
             except Exception:
                 pass
-
-            self._build_background(root, canvas)
+            self._build_background(window, canvas)
             self._build_hud(canvas)
-            self._tick(root, canvas)
-            root.mainloop()
+            self._schedule_tick()
         except Exception as exc:  # pragma: no cover - display dependent
-            logger.warning("Humanoid view exited: %s", exc)
-        finally:
-            self._root = None
-            self._canvas = None
-            try:
-                root.destroy()
-            except Exception:
-                pass
-            callback = self._on_close
-            if callback is not None:
-                try:
-                    callback()
-                except Exception:
-                    logger.debug("Humanoid on_close callback failed", exc_info=True)
+            logger.warning("Humanoid view failed: %s", exc)
+            self._destroy_window()
 
-    def _apply_fullscreen(self, root: "tk.Tk", fullscreen: bool) -> None:
-        screen_w = root.winfo_screenwidth()
-        screen_h = root.winfo_screenheight()
+    def _apply_fullscreen(self, window: "tk.Toplevel", fullscreen: bool) -> None:
+        screen_w = window.winfo_screenwidth()
+        screen_h = window.winfo_screenheight()
         if fullscreen:
             width, height, x, y = screen_w, screen_h, 0, 0
         else:
@@ -384,38 +376,62 @@ class HumanoidView:
             height = min(screen_h - 120, max(600, int(screen_h * 0.72)))
             x = (screen_w - width) // 2
             y = (screen_h - height) // 2
-        root.geometry(f"{width}x{height}+{x}+{y}")
+        window.geometry(f"{width}x{height}+{x}+{y}")
         self._width, self._height = width, height
         self._fullscreen = fullscreen
 
     def _toggle_fullscreen(self) -> None:
-        root = self._root
+        window = self._window
         canvas = self._canvas
-        if root is None or canvas is None:
+        if window is None or canvas is None:
             return
         try:
-            self._apply_fullscreen(root, not self._fullscreen)
-            self._build_background(root, canvas)
+            self._apply_fullscreen(window, not self._fullscreen)
+            self._build_background(window, canvas)
             self._rebuild_figure()
         except Exception:
             logger.debug("Fullscreen toggle failed", exc_info=True)
 
     def _request_close(self) -> None:
+        """Escape pressed in the window: close it and tell the owner."""
         self._stop.set()
-        self._shutdown()
+        self._destroy_window()
+        self._notify_closed()
 
-    def _shutdown(self) -> None:
-        root = self._root
-        self._root = None
-        if root is not None:
+    def _destroy_window(self) -> None:
+        window = self._window
+        self._window = None
+        self._canvas = None
+        self._open = False
+        self._morph_items = []
+        self._figure_items = []
+        self._morph_phase = ""
+        self._figure_shown = False
+        self._lightning_item = None
+        self._bg_photo = None
+        if window is not None:
             try:
-                root.quit()
+                window.destroy()
             except Exception:
                 pass
-            try:
-                root.destroy()
-            except Exception:
-                pass
+
+    def _notify_closed(self) -> None:
+        callback = self._on_close
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception:
+            logger.debug("Humanoid on_close callback failed", exc_info=True)
+
+    def _schedule_tick(self) -> None:
+        window = self._window
+        if window is None:
+            return
+        try:
+            window.after(TICK_MS, self._tick)
+        except Exception:
+            pass
 
     # -- background and HUD -------------------------------------------------
     def _build_background(self, root: "tk.Tk", canvas: "tk.Canvas") -> None:
@@ -427,7 +443,7 @@ class HumanoidView:
             canvas.configure(bg=INK)
             return
         try:
-            photo = ImageTk.PhotoImage(image)
+            photo = ImageTk.PhotoImage(image, master=self._window)
         except Exception:  # pragma: no cover - display dependent
             return
         self._bg_photo = photo
@@ -489,9 +505,13 @@ class HumanoidView:
                 pass
 
     # -- frame loop ---------------------------------------------------------
-    def _tick(self, root: "tk.Tk", canvas: "tk.Canvas") -> None:
+    def _tick(self) -> None:
+        window = self._window
+        canvas = self._canvas
+        if window is None or canvas is None:
+            return
         if self._stop.is_set():
-            self._shutdown()
+            self._destroy_window()
             return
         now = time.monotonic()
         dt = now - self._last_tick
@@ -513,10 +533,7 @@ class HumanoidView:
         except Exception:  # pragma: no cover - display dependent
             logger.debug("Humanoid render failed", exc_info=True)
 
-        try:
-            root.after(TICK_MS, lambda: self._tick(root, canvas))
-        except Exception:
-            pass
+        self._schedule_tick()
 
     def _render(self, canvas: "tk.Canvas", frame: HumanoidFrame) -> None:
         if not frame.morph_done:

@@ -36,6 +36,11 @@ def _get_groq_client() -> Groq:
     return _GROQ_CLIENT
 
 
+def _strip_punctuation(text: str) -> str:
+    """Lower-case and drop commas/periods so spoken punctuation never blocks a match."""
+    return " ".join(re.sub(r"[^\w\s+]", " ", str(text or "").lower()).split())
+
+
 def _correct_text(text: str) -> str:
     result = (text or "").strip()
     for pattern, replacement in getattr(config, "SPEECH_CORRECTIONS", []):
@@ -184,7 +189,7 @@ def try_local_shortcut(text: str) -> dict[str, Any] | None:
     """Instant zero-API matcher for common commands to minimize latency & preserve Groq quota."""
     corrected = _correct_text(text)
     raw = corrected.strip()
-    clean = " ".join(re.sub(r"[^\w\s+]", " ", raw.lower()).split())
+    clean = _strip_punctuation(raw)
     if not clean:
         return None
 
@@ -856,9 +861,21 @@ _STICKY_REPLY_CUES: tuple[str, ...] = (
     "speak again",
 )
 
+# Bare two-word toggles ("silent mode", "reply mode"). Matched exactly so that
+# "turn silent mode off" still resolves through _STICKY_REPLY_CUES.
+_BARE_SILENT_CUES: tuple[str, ...] = ("silent mode", "silence mode", "stay silent")
+_BARE_REPLY_CUES: tuple[str, ...] = ("reply mode", "response mode", "normal mode", "speak mode")
+
 _ALL_MODE_CUES: tuple[str, ...] = tuple(
     sorted(
-        set(_SILENT_CUES + _REPLY_CUES + _STICKY_SILENT_CUES + _STICKY_REPLY_CUES),
+        set(
+            _SILENT_CUES
+            + _REPLY_CUES
+            + _STICKY_SILENT_CUES
+            + _STICKY_REPLY_CUES
+            + _BARE_SILENT_CUES
+            + _BARE_REPLY_CUES
+        ),
         key=len,
         reverse=True,
     )
@@ -892,9 +909,16 @@ class ResponseModeController:
         """Return the effective mode for this command plus the command without cues."""
         raw = str(text or "").strip()
         low = raw.lower()
+        bare = low.strip(" .,!?")
         mode = self.sticky or ResponseMode.REPLY
 
-        if any(cue in low for cue in _STICKY_SILENT_CUES):
+        if bare in _BARE_SILENT_CUES:
+            self.sticky = ResponseMode.SILENT
+            mode = ResponseMode.SILENT
+        elif bare in _BARE_REPLY_CUES:
+            self.sticky = ResponseMode.REPLY
+            mode = ResponseMode.REPLY
+        elif any(cue in low for cue in _STICKY_SILENT_CUES):
             self.sticky = ResponseMode.SILENT
             mode = ResponseMode.SILENT
         elif any(cue in low for cue in _STICKY_REPLY_CUES):

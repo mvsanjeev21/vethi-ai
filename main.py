@@ -23,6 +23,7 @@ import config
 import google_workspace
 import humanoid_view
 import overlay
+import ui_thread
 from hud import VethiHUD
 from memory_store import MemoryStore
 import tools
@@ -277,7 +278,7 @@ class VethiAssistant:
             except Exception as exc:
                 log.warning("Could not open the humanoid view: %s", exc)
                 opened = False
-        log.info("Humanoid view open=%s", opened)
+        log.info("DECISION humanoid_open: %s", opened)
         self._refresh_menu()
         return opened
 
@@ -289,7 +290,7 @@ class VethiAssistant:
             view.close()
         except Exception as exc:
             log.warning("Humanoid close failed: %s", exc)
-        log.info("Humanoid view closed.")
+        log.info("DECISION humanoid_close: window closed")
         self._refresh_menu()
 
     def toggle_humanoid(self) -> None:
@@ -299,7 +300,7 @@ class VethiAssistant:
             self.open_humanoid()
 
     def _on_humanoid_closed(self) -> None:
-        log.info("Humanoid window exited.")
+        log.info("DECISION humanoid_close: window exited by the user")
         self._refresh_menu()
 
     def _refresh_menu(self) -> None:
@@ -436,22 +437,27 @@ class VethiAssistant:
         threading.Thread(target=_worker, name="vethi-app-refresh", daemon=True).start()
 
     def prompt_text_command(self) -> None:
-        def _worker() -> None:
-            try:
-                import tkinter as tk
-                from tkinter import simpledialog
+        """Ask for a typed command on the shared UI root (never a new Tk root)."""
+        if not ui_thread.ui_thread.available:
+            log.warning("Text command dialog unavailable (tkinter missing).")
+            return
+        if not ui_thread.ui_thread.post(self._ask_text_command):
+            log.warning("Could not open the text command dialog.")
 
-                root = tk.Tk()
-                root.withdraw()
-                root.attributes("-topmost", True)
-                cmd = simpledialog.askstring(APP_TITLE, "Type a command for Vethi AI:", parent=root)
-                root.destroy()
-                if cmd and cmd.strip():
-                    self.run_text_command_async(cmd.strip())
-            except Exception as exc:
-                log.exception("Text command dialog failed: %s", exc)
+    def _ask_text_command(self) -> None:
+        """Runs on the UI thread; simpledialog gets the shared root as parent."""
+        try:
+            from tkinter import simpledialog
 
-        threading.Thread(target=_worker, name="vethi-cmd-dialog", daemon=True).start()
+            root = ui_thread.ui_thread.root
+            if root is None:
+                return
+            log.info("Text command dialog opened.")
+            cmd = simpledialog.askstring(APP_TITLE, "Type a command for Vethi AI:", parent=root)
+            if cmd and cmd.strip():
+                self.run_text_command_async(cmd.strip())
+        except Exception as exc:
+            log.exception("Text command dialog failed: %s", exc)
 
     def start(self) -> None:
         if self._worker is not None and self._worker.is_alive():
@@ -475,10 +481,10 @@ class VethiAssistant:
             self.pending_intent = None
             self.pending_expires_at = 0.0
             self._set_state("paused", "Paused")
-            log.info("Assistant paused from tray.")
+            log.info("DECISION pause: tray toggle")
         else:
             self._set_state("listening", "Listening")
-            log.info("Assistant resumed from tray.")
+            log.info("DECISION resume: tray toggle")
 
     def trigger_listen_now(self) -> None:
         if self.paused:
@@ -536,8 +542,11 @@ class VethiAssistant:
             threshold = float(getattr(config, "VOICE_SIMILARITY_THRESHOLD", 0.72))
             res = voice_engine.verify_speaker(audio, self.voice_profile, threshold)
             ok, score = _unpack_verify(res)
-            if not ok:
-                log.info("Ignored non-owner voice (score=%s).", f"{score:.3f}" if score is not None else "n/a")
+            shown = f"{score:.3f}" if score is not None else "n/a"
+            if ok:
+                log.info("DECISION speaker_accepted: similarity=%s >= threshold=%.3f", shown, threshold)
+            else:
+                log.info("DECISION speaker_rejected: similarity=%s < threshold=%.3f", shown, threshold)
             return ok
         except Exception as exc:
             log.exception("Speaker verification error: %s", exc)
@@ -589,6 +598,7 @@ class VethiAssistant:
         """Honor the local router's stop/exit/quit/goodbye/sleep commands."""
         norm = _normalize_phrase(command_text)
         if any(re.search(rf"\b{re.escape(word)}\b", norm) for word in EXIT_INTENT_WORDS):
+            log.info("DECISION exit: stop/exit intent from %r", command_text)
             self.speak(f"Closing {APP_TITLE}. Goodbye.")
             self.stop_event.set()
             if self.icon is not None:
@@ -598,6 +608,7 @@ class VethiAssistant:
                     pass
             return
 
+        log.info("DECISION sleep: going to sleep from %r", command_text)
         self.paused = True
         self.pending_intent = None
         self.pending_expires_at = 0.0
@@ -610,7 +621,11 @@ class VethiAssistant:
             return
 
         mode, cleaned = self.response.parse(cmd)
+        previous_mode = "SILENT" if self._silent else "REPLY"
         self._silent = mode is brain.ResponseMode.SILENT
+        current_mode = "SILENT" if self._silent else "REPLY"
+        if current_mode != previous_mode:
+            log.info("DECISION mode_change: %s -> %s (command=%r)", previous_mode, current_mode, cmd)
         command = cleaned or cmd
 
         norm = _normalize_phrase(cmd)
@@ -624,6 +639,7 @@ class VethiAssistant:
             return
 
         if any(p in norm for p in PAUSE_PHRASES):
+            log.info("DECISION pause: phrase matched in %r", cmd)
             self.paused = True
             self.pending_intent = None
             self.pending_expires_at = 0.0
@@ -631,6 +647,7 @@ class VethiAssistant:
             return
 
         if any(p in norm for p in EXIT_PHRASES):
+            log.info("DECISION exit: phrase matched in %r", cmd)
             self.speak(f"Closing {APP_TITLE}. Goodbye.", force=True)
             self.stop_event.set()
             if self.icon is not None:
@@ -834,6 +851,7 @@ class VethiAssistant:
                         self._handle_command(transcript, memory)
                         self.start_follow_up_window()
                         continue
+                    log.info("DECISION skip_utterance: no wake word in %r", transcript)
                     self._set_state("listening", "Listening")
                     continue
 
@@ -889,6 +907,10 @@ def run_app(console: bool = False, no_tray: bool = False, quiet: bool = False) -
         return 0
 
     assistant = VethiAssistant(announce=not quiet)
+    # One hidden Tk root for the whole process: HUD, overlay, humanoid view and
+    # dialogs are all Toplevels on it, so no second interpreter can appear.
+    if not ui_thread.ui_thread.start():
+        log.warning("UI thread unavailable; running without windows.")
     overlay_view = overlay.VethiOverlay()
     overlay_view.start()
     assistant.attach_overlay(overlay_view)
@@ -905,6 +927,7 @@ def run_app(console: bool = False, no_tray: bool = False, quiet: bool = False) -
             return 0
 
         def on_exit(icon: pystray.Icon, _item: pystray.MenuItem) -> None:
+            log.info("DECISION exit: tray menu")
             assistant.stop_event.set()
             icon.stop()
 
@@ -969,8 +992,9 @@ def run_app(console: bool = False, no_tray: bool = False, quiet: bool = False) -
         if assistant.humanoid is not None:
             assistant.humanoid.close()
         assistant.stop()
+        ui_thread.ui_thread.stop()
         lock.release()
-        log.info("%s exited cleanly.", APP_TITLE)
+        log.info("DECISION exit: shutdown complete")
 
 
 def main() -> int:

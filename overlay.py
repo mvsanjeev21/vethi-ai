@@ -30,6 +30,7 @@ except Exception:  # pragma: no cover - depends on the machine
     tk = None
 
 import config
+import ui_thread as ui
 
 logger = logging.getLogger("vethi.overlay")
 
@@ -211,19 +212,24 @@ class VethiOverlay:
     """Thread-safe wrapper around the overlay windows.
 
     set_state() may be called from any thread; it only stores the target state.
-    The tkinter thread polls it and does all drawing, so no Tk call ever crosses
-    threads. close() stops the animations, destroys the windows and joins the
-    thread so shutdown cannot hang.
+    The windows are Toplevels on the shared root owned by ui_thread.py, and every
+    Tk call happens on that one UI thread, so no Tk call ever crosses threads and
+    no second Tk interpreter is created. close() destroys the windows and stops
+    the animation loop.
     """
 
     def __init__(self) -> None:
-        self.available = bool(tk is not None and getattr(config, "OVERLAY_ENABLED", True))
+        self.available = bool(
+            tk is not None and ui.ui_thread.available and getattr(config, "OVERLAY_ENABLED", True)
+        )
         self._lock = threading.Lock()
         self._state = IDLE
         self._label = ""
         self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-        self._root: tk.Tk | None = None
+        self._built = False
+        self._glow: dict = {}
+        self._pill: dict = {}
+        self._screen: tuple[int, int] = (0, 0)
         self._animator = OverlayAnimator()
         self._applied = (IDLE, "")
         self._last_tick = time.monotonic()
@@ -234,18 +240,17 @@ class VethiOverlay:
     # -- public API ---------------------------------------------------------
     @property
     def is_running(self) -> bool:
-        return bool(self._thread is not None and self._thread.is_alive())
+        return bool(self._built)
 
     def start(self) -> None:
         if not self.available:
             logger.info("Overlay disabled (tkinter or OVERLAY_ENABLED unavailable).")
             return
-        if self._thread is not None and self._thread.is_alive():
+        if self._built:
             return
         self._stop.clear()
         self._last_tick = time.monotonic()
-        self._thread = threading.Thread(target=self._run, name="vethi-overlay", daemon=True)
-        self._thread.start()
+        ui.ui_thread.post(self._build)
 
     def set_state(self, state: str, label: str = "") -> None:
         clean = str(state or IDLE).strip().upper()
@@ -263,56 +268,37 @@ class VethiOverlay:
 
     def close(self, timeout: float = 2.0) -> None:
         self._stop.set()
-        root = self._root
-        if root is not None:
-            try:
-                root.after(0, self._shutdown)
-            except Exception:
-                pass
-        thread = self._thread
-        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-            thread.join(timeout=timeout)
-        self._thread = None
-        self._root = None
+        if ui.ui_thread.available:
+            ui.ui_thread.call(self._shutdown, timeout=min(timeout, 2.0))
+        self._built = False
+        self._glow = {}
+        self._pill = {}
         self._shown_glow = False
         self._shown_pill = False
 
-    # -- tkinter thread -----------------------------------------------------
-    def _run(self) -> None:
-        try:
-            root = tk.Tk()
-        except Exception as exc:  # pragma: no cover - display dependent
-            logger.warning("Overlay window unavailable: %s", exc)
+    # -- UI thread ----------------------------------------------------------
+    def _build(self) -> None:
+        """Create both overlay layers on the shared root. Runs on the UI thread."""
+        if self._stop.is_set():
+            return
+        root = ui.ui_thread.root
+        if root is None:
             self.available = False
             return
-
-        self._root = root
         try:
-            root.withdraw()
-            root.overrideredirect(True)
-            try:
-                root.attributes("-topmost", True)
-            except Exception:
-                pass
-
             width = root.winfo_screenwidth()
             height = root.winfo_screenheight()
-            glow = self._make_glow_layer(root, width, height)
-            pill = self._make_pill_layer(root, width)
-
-            self._tick(root, glow, pill, width, height)
-            root.mainloop()
+            self._screen = (width, height)
+            self._glow = self._make_glow_layer(root, width, height)
+            self._pill = self._make_pill_layer(root, width)
+            self._built = True
+            self._schedule_tick()
         except Exception as exc:  # pragma: no cover - display dependent
-            logger.warning("Overlay exited: %s", exc)
-        finally:
-            self._root = None
-            try:
-                root.destroy()
-            except Exception:
-                pass
+            logger.warning("Overlay build failed: %s", exc)
+            self.available = False
 
     def _make_window(self, root: tk.Tk, width: int, height: int, x: int, y: int) -> tk.Toplevel:
-        window = tk.Toplevel(root)
+        window = tk.Toplevel(master=root)
         window.overrideredirect(True)
         window.geometry(f"{width}x{height}+{x}+{y}")
         try:
@@ -368,10 +354,21 @@ class VethiOverlay:
         self._apply_click_through(window)
         return {"window": window, "canvas": canvas, "dot": dot, "label": label, "bars": bars, "size": (width, height)}
 
-    def _tick(self, root: tk.Tk, glow: dict, pill: dict, width: int, height: int) -> None:
+    def _schedule_tick(self, delay: int = TICK_MS) -> None:
+        window = self._pill.get("window") if self._pill else None
+        if window is None:
+            return
+        try:
+            window.after(delay, self._tick)
+        except Exception:
+            pass
+
+    def _tick(self) -> None:
         if self._stop.is_set():
             self._shutdown()
             return
+        glow, pill = self._glow, self._pill
+        width, height = self._screen
 
         now = time.monotonic()
         dt = now - self._last_tick
@@ -388,11 +385,7 @@ class VethiOverlay:
         except Exception as exc:  # pragma: no cover - display dependent
             logger.debug("Overlay render failed: %s", exc)
 
-        delay = IDLE_TICK_MS if frame.idle else TICK_MS
-        try:
-            root.after(delay, lambda: self._tick(root, glow, pill, width, height))
-        except Exception:
-            pass
+        self._schedule_tick(IDLE_TICK_MS if frame.idle else TICK_MS)
 
     def _render(self, frame: OverlayFrame, glow: dict, pill: dict, width: int, height: int) -> None:
         glow_window = glow["window"]
@@ -513,17 +506,16 @@ class VethiOverlay:
         return left, top, right, bottom
 
     def _shutdown(self) -> None:
-        root = self._root
-        self._root = None
-        if root is not None:
-            try:
-                root.quit()
-            except Exception:
-                pass
-            try:
-                root.destroy()
-            except Exception:
-                pass
+        for layer in (self._glow, self._pill):
+            window = layer.get("window") if layer else None
+            if window is not None:
+                try:
+                    window.destroy()
+                except Exception:
+                    pass
+        self._glow = {}
+        self._pill = {}
+        self._built = False
 
 
 def _foreground_window_rect() -> tuple[int, int, int, int] | None:

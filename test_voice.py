@@ -1,3 +1,4 @@
+import test_support  # noqa: F401
 import sys
 import numpy as np
 import config

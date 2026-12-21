@@ -119,6 +119,18 @@ faceless bust with flowing hair strands, breathing shimmer, an occasional forked
 lightning arc, and a pulse tied to LISTENING / WORKING / SPEAKING / IDLE. Voice
 commands keep working while it is open because it runs on its own thread.
 
+## One UI thread
+
+Windows cannot host several independent Tk interpreters in one process: the
+second `tk.Tk()` fails with `image "pyimageN" doesn't exist`. So `ui_thread.py`
+owns exactly one hidden root on one daemon thread, and the HUD, the overlay
+layers, the humanoid view and the text-command dialog are all
+`tk.Toplevel(master=root)` children of it. Other threads only call
+`ui_thread.post()` (fire and forget) or `ui_thread.call()` (wait for a result);
+the UI thread drains that queue every 16 ms. Every `PhotoImage` is created with
+an explicit `master=` and kept on its widget's owner. On shutdown the windows
+close, the voice loop stops, then the root is destroyed and the thread joined.
+
 ## Privacy defaults
 
 WhatsApp messages are drafted, never auto-sent, until you change

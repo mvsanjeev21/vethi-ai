@@ -82,6 +82,12 @@ SPEECH_CORRECTIONS: list[tuple[str, str]] = [
     (r"\blinked\s+in\b", "linkedin"),
     (r"\bpower\s+point\b", "powerpoint"),
     (r"\banti\s+gravity\b", "antigravity"),
+    # Live Whisper mishears of the mode commands. Deliberately narrow: only whole
+    # phrases are rewritten, so an ambiguous word like "top" is never remapped.
+    (r"\breplay\s+mode\b", "reply mode"),
+    (r"\bno\s+need\s+reason\b", "no need response"),
+    (r"\bsilence\s+mode\b", "silent mode"),
+    (r"\bhuman\s+oid\b", "humanoid"),
 ]
 
 WHISPER_HALLUCINATIONS: set[str] = {
@@ -103,7 +109,9 @@ STT_LANGUAGE: str = _env("STT_LANGUAGE") or "en"
 STT_PROMPT: str = (
     _env("STT_PROMPT")
     or (
-        "Hey Vethi, Hey Vedhi AI, Okay Vethi, open WhatsApp, YouTube, Gmail, "
+        "Hey Vethi, Hey Vedhi AI, Okay Vethi, stop, sleep, reply mode, "
+        "silent mode, no need response, open humanoid, close humanoid, "
+        "normal view, morning briefing, open WhatsApp, YouTube, Gmail, "
         "Google Calendar, Claude, ChatGPT, Copilot, Gemini, Cursor, VS Code, "
         "Antigravity, GitHub, Instagram, LinkedIn, Telegram, Spotify, Canva, "
         "Word, Excel, PowerPoint, Notepad, Chrome, Edge, Firefox, Phone Link, "
@@ -115,6 +123,11 @@ SAMPLE_RATE: int = 16000
 CHANNELS: int = 1
 RMS_SPEECH_THRESHOLD: float = 0.015
 MIN_SPEECH_SECONDS: float = 0.25
+# Hard floor for an accepted capture. Short one-word commands ("stop", "sleep")
+# run about 0.2 s, so this must stay below MIN_SPEECH_SECONDS.
+MIN_AUDIO_SECONDS: float = 0.12
+# Audio kept from just before the trigger so the first consonant is not clipped.
+PREROLL_SECONDS: float = 0.30
 MAX_COMMAND_SECONDS: float = 8.0
 SILENCE_ENDPOINT_SECONDS: float = 0.65
 FOLLOW_UP_WINDOW_SECONDS: float = 25.0

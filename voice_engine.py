@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import difflib
 import hashlib
 import io
@@ -67,22 +68,36 @@ def record_utterance(
         device = getattr(config, "MIC_DEVICE_INDEX", None)
     limit_seconds = float(max_seconds if max_seconds is not None else config.MAX_COMMAND_SECONDS)
     audio_buffer: list[np.ndarray] = []
+    preroll: collections.deque[np.ndarray] = collections.deque()
+    preroll_samples = int(max(0.0, float(getattr(config, "PREROLL_SECONDS", 0.30))) * config.SAMPLE_RATE)
+    preroll_total = 0
     triggered = False
     speech_started_at = 0.0
     last_speech_at = 0.0
     silence_limit = float(getattr(config, "SILENCE_ENDPOINT_SECONDS", 0.65))
 
     def callback(indata, frames, cb_time, status):
-        nonlocal triggered, speech_started_at, last_speech_at
+        nonlocal triggered, speech_started_at, last_speech_at, preroll_total
         now = time.monotonic()
         rms = float(np.sqrt(np.mean(indata ** 2)))
         if rms > config.RMS_SPEECH_THRESHOLD:
             if not triggered:
                 triggered = True
                 speech_started_at = now
+                # Keep the audio just before the trigger so a short word like
+                # "stop" is not clipped at the start.
+                audio_buffer.extend(preroll)
+                preroll.clear()
+                preroll_total = 0
             last_speech_at = now
         if triggered:
             audio_buffer.append(indata.copy())
+        elif preroll_samples > 0:
+            chunk = indata.copy()
+            preroll.append(chunk)
+            preroll_total += len(chunk)
+            while preroll and preroll_total > preroll_samples:
+                preroll_total -= len(preroll.popleft())
 
     start_at = time.monotonic()
     with sd.InputStream(
@@ -103,9 +118,31 @@ def record_utterance(
     if not triggered or not audio_buffer:
         return None
     full_audio = np.concatenate(audio_buffer, axis=0).flatten()
-    if len(full_audio) < config.MIN_SPEECH_SECONDS * config.SAMPLE_RATE:
+    if not meets_minimum_duration(full_audio):
+        logger.info(
+            "Dropped %.2fs capture (below the %.2fs floor).",
+            len(full_audio) / max(1, config.SAMPLE_RATE),
+            float(getattr(config, "MIN_AUDIO_SECONDS", 0.12)),
+        )
         return None
     return full_audio
+
+
+def meets_minimum_duration(
+    audio: np.ndarray | None,
+    sr: int | None = None,
+    minimum: float | None = None,
+) -> bool:
+    """True when a capture is long enough to transcribe (short words included)."""
+    if audio is None:
+        return False
+    sample_rate = int(sr if sr is not None else config.SAMPLE_RATE)
+    floor = float(getattr(config, "MIN_AUDIO_SECONDS", 0.12) if minimum is None else minimum)
+    try:
+        samples = int(np.asarray(audio).size)
+    except Exception:
+        return False
+    return samples >= floor * sample_rate
 
 
 def extract_voice_embedding(audio: np.ndarray, sr: int = config.SAMPLE_RATE) -> np.ndarray:
@@ -257,6 +294,13 @@ def transcribe_audio(audio: np.ndarray) -> str:
         return ""
 
 
+def clean_remainder(text: str) -> str:
+    """Strip commas/periods and tidy spaces so "Close, Humanoid." matches cleanly."""
+    cleaned = re.sub(r"[,;:.!?]+", " ", str(text or ""))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned.strip(" -")
+
+
 def _strip_single_wake_prefix(text: str) -> tuple[bool, str]:
     raw = text.strip()
     if not raw:
@@ -274,7 +318,7 @@ def _strip_single_wake_prefix(text: str) -> tuple[bool, str]:
         )
         match = re.match(pattern, raw, flags=re.IGNORECASE)
         if match:
-            return True, raw[match.end() :].strip()
+            return True, clean_remainder(raw[match.end() :])
 
     # 2. Fuzzy fallback on the first 1-2 words (catches e.g. "Vedy", "Veti", "Wethi")
     words = re.findall(r"[A-Za-z]+", raw)
@@ -295,7 +339,7 @@ def _strip_single_wake_prefix(text: str) -> tuple[bool, str]:
                     flags=re.IGNORECASE,
                 )
                 if m:
-                    return True, raw[m.end() :].strip()
+                    return True, clean_remainder(raw[m.end() :])
 
     return False, ""
 

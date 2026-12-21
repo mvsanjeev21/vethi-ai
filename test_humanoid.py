@@ -8,6 +8,8 @@ its stub mode, so this runs on headless Linux and on Windows alike.
 
 from __future__ import annotations
 
+import test_support  # noqa: F401  (headless stubs before the app imports)
+
 import threading
 import unittest
 from unittest.mock import patch
