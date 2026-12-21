@@ -659,6 +659,19 @@ class VethiAssistant:
 
         self._set_state("thinking", "Thinking...")
 
+        routine: dict[str, Any] | None = None
+        try:
+            routine = memory.find_custom_routine(command)
+        except Exception as exc:
+            log.warning("Routine lookup failed: %s", exc)
+        if routine:
+            log.info(
+                "DECISION routine_matched: %r -> %r", command, routine["instruction_or_steps"]
+            )
+            memory.bump_routine_hit(str(routine["trigger_phrase"]))
+            self.speak(f"Running your {routine['trigger_phrase']} routine.")
+            command = str(routine["instruction_or_steps"])
+
         shortcut: Any = None
         try:
             shortcut = brain.try_local_shortcut(command)
@@ -670,6 +683,51 @@ class VethiAssistant:
             return
 
         self._run_agent_command(command, memory)
+
+    def _handle_learning_intent(self, intent_data: dict[str, Any], memory: MemoryStore) -> str:
+        """Apply a personal-training phrase locally, with no API call."""
+        intent = str(intent_data.get("intent", ""))
+        target = str(intent_data.get("target", "")).strip()
+        message = str(intent_data.get("message", "")).strip()
+        try:
+            if intent == "save_rule":
+                rule_type = target or "preference"
+                memory.save_learned_rule(message[:60], message, rule_type)
+                log.info("DECISION rule_saved: type=%s rule=%r", rule_type, message)
+                return f"Saved. I will remember: {message}."
+            if intent == "save_routine":
+                memory.save_custom_routine(target, message)
+                log.info("DECISION routine_saved: trigger=%r instruction=%r", target, message)
+                return f"Got it. When you say {target}, I will {message}."
+            if intent == "delete_rule":
+                if target == "routine":
+                    removed = memory.delete_custom_routine(message)
+                elif target == "rule":
+                    removed = memory.delete_learned_rule(message)
+                else:
+                    removed = memory.delete_learned_rule(message) or memory.delete_custom_routine(message)
+                log.info("DECISION rule_deleted: kind=%s name=%r removed=%s", target, message, removed)
+                return f"Forgot {message}." if removed else f"I had nothing saved as {message}."
+            if intent == "list_learned":
+                rules = memory.list_learned_rules()
+                routines = memory.list_custom_routines()
+                log.info("DECISION learned_listed: rules=%d routines=%d", len(rules), len(routines))
+                if not rules and not routines:
+                    return "You have not taught me anything yet."
+                parts: list[str] = []
+                if routines:
+                    triggers = ", ".join(str(r["trigger_phrase"]) for r in routines[:6])
+                    parts.append(f"{len(routines)} routine{'s' if len(routines) != 1 else ''}: {triggers}")
+                if rules:
+                    detail = "; ".join(
+                        f"{r['trigger_or_topic']}: {str(r['rule_text'])[:60]}" for r in rules[:4]
+                    )
+                    parts.append(f"{len(rules)} rule{'s' if len(rules) != 1 else ''}: {detail}")
+                return "I have learned " + ". ".join(parts) + "."
+        except Exception as exc:
+            log.exception("Learning intent failed: %s", exc)
+            return "Sorry, I could not save that."
+        return "Nothing to do."
 
     def _run_shortcut(self, intent_data: dict[str, Any], cmd: str, memory: MemoryStore) -> None:
         """Execute a zero-API local shortcut (the fast path)."""
@@ -690,6 +748,8 @@ class VethiAssistant:
         elif intent_name == "close_humanoid":
             self.close_humanoid()
             reply = "Back to the compact view."
+        elif intent_name in {"save_rule", "save_routine", "delete_rule", "list_learned"}:
+            reply = self._handle_learning_intent(intent_data, memory)
         else:
             try:
                 reply = actions.execute_intent(intent_data, memory_store=memory, confirmed=False)

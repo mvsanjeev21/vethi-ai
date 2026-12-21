@@ -113,6 +113,29 @@ TOOL_SPECS: list[dict[str, Any]] = [
     _schema("remember", "Persist a fact locally under a key.", {"key": _STR, "value": _STR}, ["key", "value"]),
     _schema("recall", "Look up a saved fact or contact by key or name.", {"query": _STR}, ["query"]),
     _schema(
+        "save_learned_rule",
+        "Remember a durable preference, correction, default path or nickname the user taught you.",
+        {"topic": _STR, "rule": _STR, "rule_type": _STR},
+        ["topic", "rule"],
+    ),
+    _schema(
+        "save_custom_routine",
+        "Teach a phrase that runs a saved instruction, e.g. trigger 'morning setup' -> 'open Chrome and Excel'.",
+        {"trigger": _STR, "instruction": _STR},
+        ["trigger", "instruction"],
+    ),
+    _schema(
+        "list_learned_knowledge",
+        "Read back the learned rules, custom routines and recent corrections. kind is all, rules, routines or corrections.",
+        {"kind": _STR},
+    ),
+    _schema(
+        "delete_learned_rule",
+        "Forget a learned rule or custom routine by its topic or trigger phrase.",
+        {"name": _STR, "kind": _STR},
+        ["name"],
+    ),
+    _schema(
         "compile_deliverable",
         "Compile verified data into a clean .xlsx workbook or .docx document and leave it open in the "
         "foreground. Provide columns + rows for tables, and sections for documents.",
@@ -163,6 +186,30 @@ def needs_confirmation(name: str, args: dict[str, Any]) -> str | None:
         return template.format(**args)
     except (KeyError, IndexError):
         return "This action needs your confirmation. Say yes to confirm."
+
+
+def _describe_learned(memory_store: Any, kind: str) -> str:
+    """Short human-readable dump of the personal training layer."""
+    which = str(kind or "all").strip().lower()
+    lines: list[str] = []
+    if which in {"all", "rules"}:
+        rules = memory_store.list_learned_rules()
+        if rules:
+            lines.append("Rules:")
+            lines.extend(f"- {r['trigger_or_topic']}: {r['rule_text']}" for r in rules[:10])
+    if which in {"all", "routines"}:
+        routines = memory_store.list_custom_routines()
+        if routines:
+            lines.append("Routines:")
+            lines.extend(f"- {r['trigger_phrase']}: {r['instruction_or_steps']}" for r in routines[:10])
+    if which in {"all", "corrections"}:
+        corrections = memory_store.recent_corrections(5)
+        if corrections:
+            lines.append("Corrections:")
+            lines.extend(
+                f"- '{c['wrong_action_or_text']}' -> '{c['user_correction']}'" for c in corrections
+            )
+    return "\n".join(lines) if lines else "Nothing learned yet."
 
 
 def is_observation_tool(name: str) -> bool:
@@ -247,6 +294,39 @@ def dispatch(name: str, args: dict[str, Any], memory_store: Any = None) -> str:
             )
         if name == "ask_ai_app":
             return actions.ask_ai_app(str(args.get("app", "claude")), str(args.get("prompt") or ""))
+        if name == "save_learned_rule":
+            if memory_store is None:
+                return "ERROR: memory store unavailable."
+            rule = str(args.get("rule", "")).strip()
+            topic = str(args.get("topic", "")).strip() or rule[:40]
+            if not rule:
+                return "ERROR: save_learned_rule needs a rule."
+            memory_store.save_learned_rule(topic, rule, str(args.get("rule_type", "preference")))
+            return f"Learned: {topic} -> {rule}"
+        if name == "save_custom_routine":
+            if memory_store is None:
+                return "ERROR: memory store unavailable."
+            trigger = str(args.get("trigger", "")).strip()
+            instruction = str(args.get("instruction", "")).strip()
+            if not trigger or not instruction:
+                return "ERROR: save_custom_routine needs a trigger and an instruction."
+            memory_store.save_custom_routine(trigger, instruction)
+            return f"Routine saved: when the user says '{trigger}', run '{instruction}'."
+        if name == "list_learned_knowledge":
+            if memory_store is None:
+                return "ERROR: memory store unavailable."
+            return _describe_learned(memory_store, str(args.get("kind", "all")))
+        if name == "delete_learned_rule":
+            if memory_store is None:
+                return "ERROR: memory store unavailable."
+            target = str(args.get("name", "")).strip()
+            if not target:
+                return "ERROR: delete_learned_rule needs a name."
+            removed_rule = memory_store.delete_learned_rule(target)
+            removed_routine = memory_store.delete_custom_routine(target)
+            if not (removed_rule or removed_routine):
+                return f"I could not find a learned rule or routine called '{target}'."
+            return f"Forgot '{target}'."
         if name == "save_note":
             return tools.save_note(str(args.get("text", "")), memory_store=memory_store)
         if name == "start_timer":

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -13,8 +14,22 @@ import config
 logger = config.setup_logging()
 
 
+_PHONE_RE = re.compile(r"\+?\d[\d\s().-]{7,}\d")
+_PUNCT_RE = re.compile(r"[^\w\s]")
+RULE_TYPES = ("preference", "correction", "path_default", "nickname")
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def normalize_trigger(text: str) -> str:
+    """Lowercase, strip punctuation and collapse spaces so triggers match speech."""
+    return " ".join(_PUNCT_RE.sub(" ", str(text or "").lower()).split())
+
+
+def scrub_phone_numbers(text: str) -> str:
+    return _PHONE_RE.sub("[number]", str(text or ""))
 
 
 class MemoryStore:
@@ -100,6 +115,46 @@ class MemoryStore:
                     user_text TEXT NOT NULL,
                     intent TEXT NOT NULL,
                     summary TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            # Personal training layer. CREATE IF NOT EXISTS keeps existing rows.
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS learned_rules (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    trigger_or_topic TEXT NOT NULL,
+                    rule_text TEXT NOT NULL,
+                    rule_type TEXT NOT NULL DEFAULT 'preference',
+                    hit_count INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_learned_rules_key
+                ON learned_rules (trigger_or_topic, rule_type)
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS custom_routines (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    trigger_phrase TEXT UNIQUE NOT NULL,
+                    instruction_or_steps TEXT NOT NULL,
+                    hit_count INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS correction_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    wrong_action_or_text TEXT NOT NULL,
+                    user_correction TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 )
                 """
@@ -330,3 +385,201 @@ class MemoryStore:
                 lines.append(f"- {c['name']}{alias_part}{app_part}")
 
         return "\n".join(lines) if lines else "No saved facts or contacts yet."
+
+    # -- personal training: learned rules, routines, corrections ------------
+    def save_learned_rule(
+        self,
+        trigger_or_topic: str,
+        rule_text: str,
+        rule_type: str = "preference",
+    ) -> int:
+        topic = normalize_trigger(trigger_or_topic)
+        rule = str(rule_text or "").strip()
+        kind = str(rule_type or "preference").strip().lower()
+        if kind not in RULE_TYPES:
+            kind = "preference"
+        if not topic or not rule:
+            raise ValueError("A learned rule needs a topic and a rule text.")
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO learned_rules (trigger_or_topic, rule_text, rule_type, hit_count, updated_at)
+                VALUES (?, ?, ?, 0, ?)
+                ON CONFLICT(trigger_or_topic, rule_type) DO UPDATE SET
+                    rule_text = excluded.rule_text,
+                    updated_at = excluded.updated_at
+                """,
+                (topic, rule, kind, _utc_now()),
+            )
+            row = conn.execute(
+                "SELECT id FROM learned_rules WHERE trigger_or_topic = ? AND rule_type = ?",
+                (topic, kind),
+            ).fetchone()
+        return int(row["id"]) if row else 0
+
+    def list_learned_rules(self, rule_type: str | None = None) -> list[dict[str, Any]]:
+        query = "SELECT id, trigger_or_topic, rule_text, rule_type, hit_count, updated_at FROM learned_rules"
+        params: tuple[Any, ...] = ()
+        if rule_type:
+            query += " WHERE rule_type = ?"
+            params = (str(rule_type).strip().lower(),)
+        query += " ORDER BY updated_at DESC, id DESC"
+        with self._conn() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def find_learned_rule(self, topic: str) -> dict[str, Any] | None:
+        key = normalize_trigger(topic)
+        if not key:
+            return None
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT id, trigger_or_topic, rule_text, rule_type, hit_count, updated_at
+                FROM learned_rules
+                WHERE trigger_or_topic = ? OR trigger_or_topic LIKE ?
+                ORDER BY (trigger_or_topic = ?) DESC, hit_count DESC
+                LIMIT 1
+                """,
+                (key, f"%{key}%", key),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def delete_learned_rule(self, name: str) -> bool:
+        key = normalize_trigger(name)
+        if not key:
+            return False
+        with self._conn() as conn:
+            cur = conn.execute(
+                """
+                DELETE FROM learned_rules
+                WHERE trigger_or_topic = ? OR trigger_or_topic LIKE ? OR LOWER(rule_text) LIKE ?
+                """,
+                (key, f"%{key}%", f"%{key}%"),
+            )
+        return cur.rowcount > 0
+
+    def bump_rule_hit(self, rule_id: int) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE learned_rules SET hit_count = hit_count + 1, updated_at = ? WHERE id = ?",
+                (_utc_now(), int(rule_id)),
+            )
+
+    def save_custom_routine(self, trigger_phrase: str, instruction_or_steps: str) -> int:
+        trigger = normalize_trigger(trigger_phrase)
+        instruction = str(instruction_or_steps or "").strip()
+        if not trigger or not instruction:
+            raise ValueError("A routine needs a trigger phrase and an instruction.")
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO custom_routines (trigger_phrase, instruction_or_steps, hit_count, updated_at)
+                VALUES (?, ?, 0, ?)
+                ON CONFLICT(trigger_phrase) DO UPDATE SET
+                    instruction_or_steps = excluded.instruction_or_steps,
+                    updated_at = excluded.updated_at
+                """,
+                (trigger, instruction, _utc_now()),
+            )
+            row = conn.execute(
+                "SELECT id FROM custom_routines WHERE trigger_phrase = ?",
+                (trigger,),
+            ).fetchone()
+        return int(row["id"]) if row else 0
+
+    def list_custom_routines(self) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, trigger_phrase, instruction_or_steps, hit_count, updated_at
+                FROM custom_routines
+                ORDER BY hit_count DESC, updated_at DESC
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def find_custom_routine(self, text: str) -> dict[str, Any] | None:
+        trigger = normalize_trigger(text)
+        if not trigger:
+            return None
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT id, trigger_phrase, instruction_or_steps, hit_count, updated_at
+                FROM custom_routines
+                WHERE trigger_phrase = ?
+                LIMIT 1
+                """,
+                (trigger,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def delete_custom_routine(self, name: str) -> bool:
+        trigger = normalize_trigger(name)
+        if not trigger:
+            return False
+        with self._conn() as conn:
+            cur = conn.execute(
+                "DELETE FROM custom_routines WHERE trigger_phrase = ? OR trigger_phrase LIKE ?",
+                (trigger, f"%{trigger}%"),
+            )
+        return cur.rowcount > 0
+
+    def bump_routine_hit(self, trigger_phrase: str) -> None:
+        trigger = normalize_trigger(trigger_phrase)
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE custom_routines SET hit_count = hit_count + 1, updated_at = ? WHERE trigger_phrase = ?",
+                (_utc_now(), trigger),
+            )
+
+    def log_correction(self, wrong_action_or_text: str, user_correction: str) -> int:
+        wrong = str(wrong_action_or_text or "").strip()
+        right = str(user_correction or "").strip()
+        if not wrong or not right:
+            raise ValueError("A correction needs both the wrong and the right text.")
+        with self._conn() as conn:
+            cur = conn.execute(
+                "INSERT INTO correction_history (wrong_action_or_text, user_correction, created_at) VALUES (?, ?, ?)",
+                (wrong, right, _utc_now()),
+            )
+        return int(cur.lastrowid or 0)
+
+    def recent_corrections(self, limit: int = 5) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, wrong_action_or_text, user_correction, created_at
+                FROM correction_history
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def build_learned_context(self, max_rules: int = 8, max_corrections: int = 3) -> str:
+        """Compact, phone-scrubbed summary of what the user taught the assistant."""
+        lines: list[str] = []
+        rules = self.list_learned_rules()[:max_rules]
+        if rules:
+            lines.append("Learned rules:")
+            for rule in rules:
+                text = scrub_phone_numbers(str(rule["rule_text"]))[:160]
+                lines.append(f"- [{rule['rule_type']}] {rule['trigger_or_topic']}: {text}")
+        routines = self.list_custom_routines()[:max_rules]
+        if routines:
+            lines.append("Custom routines (say the trigger to run it):")
+            for routine in routines:
+                lines.append(f"- {routine['trigger_phrase']}")
+        corrections = self.recent_corrections(max_corrections)
+        if corrections:
+            lines.append("Recent corrections:")
+            for item in corrections:
+                wrong = scrub_phone_numbers(str(item["wrong_action_or_text"]))[:80]
+                right = scrub_phone_numbers(str(item["user_correction"]))[:80]
+                lines.append(f"- '{wrong}' should have been '{right}'")
+        if not lines:
+            return ""
+        return "\n".join(lines)[:1200]

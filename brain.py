@@ -185,6 +185,82 @@ def _gemini_generate(contents: Any, thinking: str = "minimal") -> str:
         return "Sorry, I could not reach Gemini right now."
 
 
+def _match_learning_phrase(raw: str, clean: str) -> dict[str, Any] | None:
+    """Recognise the phrases that teach VETHI a routine, rule or correction."""
+    low = raw.strip().lower()
+
+    if clean in {
+        "what have you learned",
+        "what have you learnt",
+        "list my routines",
+        "list my rules",
+        "list my learned rules",
+        "what do you know about me",
+    }:
+        return {"intent": "list_learned", "reply": "Here is what you have taught me."}
+
+    match = re.match(r"^forget (rule|routine)\s+(.+)$", clean)
+    if match:
+        kind = match.group(1)
+        name = match.group(2).strip(" .")
+        if name:
+            return {
+                "intent": "delete_rule",
+                "target": kind,
+                "message": name,
+                "reply": f"Forgetting that {kind}.",
+            }
+
+    # "when I say <trigger>, <instruction>" -> custom routine.
+    if " i mean " not in low:
+        match = re.match(r"^when i say\s+(.+?)\s*(?:,|:|\bthen\b)\s*(.+)$", low)
+        if match:
+            trigger = match.group(1).strip(" ,.:;")
+            instruction = match.group(2).strip(" ,.:;")
+            if trigger and instruction and len(trigger.split()) <= 6:
+                return {
+                    "intent": "save_routine",
+                    "target": trigger,
+                    "message": instruction,
+                    "reply": f"Got it. When you say {trigger}, I will {instruction}.",
+                }
+
+    match = re.match(r"^remember (?:that )?(.+)$", clean)
+    if match:
+        rule = match.group(1).strip(" .")
+        if len(rule.split()) >= 2:
+            return {
+                "intent": "save_rule",
+                "target": "preference",
+                "message": rule,
+                "reply": "Noted. I will remember that.",
+            }
+
+    match = re.match(r"^next time (.+)$", clean)
+    if match:
+        rule = match.group(1).strip(" .")
+        if len(rule.split()) >= 2:
+            return {
+                "intent": "save_rule",
+                "target": "correction",
+                "message": rule,
+                "reply": "Understood. I will do it that way next time.",
+            }
+
+    match = re.match(r"^always (.+)$", clean)
+    if match:
+        rule = match.group(1).strip(" .")
+        if len(rule.split()) >= 3:
+            return {
+                "intent": "save_rule",
+                "target": "preference",
+                "message": rule,
+                "reply": "Noted. I will always do that.",
+            }
+
+    return None
+
+
 def try_local_shortcut(text: str) -> dict[str, Any] | None:
     """Instant zero-API matcher for common commands to minimize latency & preserve Groq quota."""
     corrected = _correct_text(text)
@@ -203,6 +279,10 @@ def try_local_shortcut(text: str) -> dict[str, Any] | None:
         }
     if clean in {"normal view", "back to normal view", "normal mode"}:
         return {"intent": "close_humanoid", "reply": "Back to the compact view."}
+
+    learning = _match_learning_phrase(raw, clean)
+    if learning is not None:
+        return learning
 
     now = datetime.now()
 
@@ -1066,6 +1146,21 @@ def _yield_requested(yield_check: Callable[[], bool] | None) -> bool:
         return False
 
 
+def _agent_system_content(memory_store: MemoryStore | None = None) -> str:
+    """Base operator prompt plus what the user taught VETHI (phone-scrubbed)."""
+    content = _AGENT_SYSTEM_PROMPT + "\n" + agent_tools.observe_environment()
+    if memory_store is None:
+        return content
+    try:
+        learned = memory_store.build_learned_context()
+    except Exception as exc:
+        logger.warning("Learned context unavailable: %s", exc)
+        return content
+    if learned:
+        content += "\n\nWhat the user taught you (follow these):\n" + learned
+    return content
+
+
 def run_agent(
     goal: str,
     *,
@@ -1090,7 +1185,7 @@ def run_agent(
     turns_allowed = max(1, int(max_turns))
     transcript: list[tuple[str, str]] = []
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": _AGENT_SYSTEM_PROMPT + "\n" + agent_tools.observe_environment()},
+        {"role": "system", "content": _agent_system_content(memory_store)},
         {"role": "user", "content": text},
     ]
 
