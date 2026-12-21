@@ -12,3 +12,5 @@ temp_*.mp3
 __pycache__/
 venv/
 *.pyc
+credentials.json
+keys.txt
