@@ -341,7 +341,16 @@ class VethiOverlay:
         window = self._make_window(root, width, height, x, 16)
         canvas = tk.Canvas(window, width=width, height=height, bg=TRANSPARENT_KEY, highlightthickness=0, bd=0)
         canvas.pack()
-        self._enable_colour_key(window)
+        colour_key = self._enable_colour_key(window)
+        if not colour_key:
+            # Without a colour key the window would show an opaque #010203 block;
+            # paint the whole window as the pill so the fallback still looks right.
+            try:
+                window.configure(bg=PILL_BG)
+                canvas.configure(bg=PILL_BG)
+            except Exception:  # pragma: no cover - display dependent
+                logger.debug("Could not restyle the pill window.")
+            logger.info("Pill colour-key unavailable; using an opaque pill card.")
         canvas.create_rectangle(2, 2, width - 2, height - 2, fill=PILL_BG, outline=ACCENT, width=1)
         dot = canvas.create_oval(16, 23, 26, 33, fill=ACCENT, outline="")
         label = canvas.create_text(
@@ -352,7 +361,15 @@ class VethiOverlay:
             for _ in range(5)
         ]
         self._apply_click_through(window)
-        return {"window": window, "canvas": canvas, "dot": dot, "label": label, "bars": bars, "size": (width, height)}
+        return {
+            "window": window,
+            "canvas": canvas,
+            "dot": dot,
+            "label": label,
+            "bars": bars,
+            "size": (width, height),
+            "colour_key": colour_key,
+        }
 
     def _schedule_tick(self, delay: int = TICK_MS) -> None:
         window = self._pill.get("window") if self._pill else None

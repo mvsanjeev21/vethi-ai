@@ -147,6 +147,14 @@ callbacks, REPLY/SILENT parsing and the .xlsx/.docx builders.
 python -m unittest test_agent -v
 ```
 
+The rest of the cross-platform suites run the same way: `test_overlay`, `test_humanoid`,
+`test_ui_thread`, `test_ui_windows`, `test_phrases`, `test_activity` (user-takeover
+detection) and `test_safety` (the confirmation gate).
+
+```
+python -m unittest test_agent test_overlay test_humanoid test_ui_thread test_ui_windows test_phrases test_activity test_safety
+```
+
 Offline scripts: `test_brain.py`, `test_actions.py`, `test_upgrades.py`, `test_voice.py`.
 They need Windows, a microphone, a populated Start Menu and a live `.env`, so run them on
 the target laptop:

@@ -130,6 +130,11 @@ MIN_AUDIO_SECONDS: float = 0.12
 PREROLL_SECONDS: float = 0.30
 MAX_COMMAND_SECONDS: float = 8.0
 SILENCE_ENDPOINT_SECONDS: float = 0.65
+# A desk click or a cough can cross the RMS threshold for a single block. Require
+# a couple of active frames and a little voiced audio before paying for a Whisper
+# call; a spoken "stop" (~0.2 s) still passes both.
+MIN_SPEECH_FRAMES: int = 2
+MIN_ACTIVE_SPEECH_SECONDS: float = 0.08
 FOLLOW_UP_WINDOW_SECONDS: float = 25.0
 
 VOICE_PROFILE_PATH: Path = BASE_DIR / "owner_voice.npy"

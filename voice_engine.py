@@ -74,13 +74,18 @@ def record_utterance(
     triggered = False
     speech_started_at = 0.0
     last_speech_at = 0.0
+    speech_frames = 0
+    speech_samples = 0
     silence_limit = float(getattr(config, "SILENCE_ENDPOINT_SECONDS", 0.65))
 
     def callback(indata, frames, cb_time, status):
         nonlocal triggered, speech_started_at, last_speech_at, preroll_total
+        nonlocal speech_frames, speech_samples
         now = time.monotonic()
         rms = float(np.sqrt(np.mean(indata ** 2)))
         if rms > config.RMS_SPEECH_THRESHOLD:
+            speech_frames += 1
+            speech_samples += int(frames)
             if not triggered:
                 triggered = True
                 speech_started_at = now
@@ -117,6 +122,13 @@ def record_utterance(
 
     if not triggered or not audio_buffer:
         return None
+    if not has_enough_speech(speech_frames, speech_samples):
+        logger.info(
+            "Dropped a %d-frame, %.0fms blip: too short to be a command.",
+            speech_frames,
+            1000.0 * speech_samples / max(1, config.SAMPLE_RATE),
+        )
+        return None
     full_audio = np.concatenate(audio_buffer, axis=0).flatten()
     if not meets_minimum_duration(full_audio):
         logger.info(
@@ -126,6 +138,18 @@ def record_utterance(
         )
         return None
     return full_audio
+
+
+def has_enough_speech(frames: int, samples: int, sr: int | None = None) -> bool:
+    """True when a capture holds more than a single click or cough.
+
+    A click crosses the RMS threshold for one block; a spoken word spans several
+    blocks and a little voiced audio, so a quick "stop" still passes.
+    """
+    sample_rate = int(sr if sr is not None else config.SAMPLE_RATE)
+    frames_needed = max(1, int(getattr(config, "MIN_SPEECH_FRAMES", 2)))
+    samples_needed = max(0.0, float(getattr(config, "MIN_ACTIVE_SPEECH_SECONDS", 0.08))) * sample_rate
+    return int(frames) >= frames_needed and int(samples) >= samples_needed
 
 
 def meets_minimum_duration(

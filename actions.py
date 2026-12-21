@@ -91,13 +91,23 @@ class UserActivityMonitor:
         self._user32 = ctypes.windll.user32 if sys.platform == "win32" else None
         self._baseline: tuple[int, int] | None = None
         self._ignore_until = 0.0
+        self._resync_pending = False
 
     def mark_automation(self, seconds: float | None = None) -> None:
+        """Ignore input for the cooldown and re-anchor the cursor baseline.
+
+        The baseline is refreshed now and again when the cooldown expires, so a
+        tool that moves the cursor for longer than the cooldown cannot look like
+        the user taking over.
+        """
         cooldown = self.automation_cooldown if seconds is None else float(seconds)
         self._ignore_until = time.monotonic() + cooldown
+        self._baseline = self._cursor()
+        self._resync_pending = True
 
     def snapshot(self) -> None:
         self._baseline = self._cursor()
+        self._resync_pending = False
 
     def _cursor(self) -> tuple[int, int] | None:
         if self._user32 is None:
@@ -120,10 +130,18 @@ class UserActivityMonitor:
 
     def user_active(self) -> bool:
         if time.monotonic() < self._ignore_until:
+            # Track our own movement so the cooldown ends on the real position.
+            self._baseline = self._cursor()
             return False
         position = self._cursor()
         if position is None:
             return False
+        if self._resync_pending:
+            # First look after automation: adopt this position as the baseline,
+            # but still honour Escape on this poll.
+            self._resync_pending = False
+            self._baseline = position
+            return self._escape_pressed()
         if self._baseline is None:
             self._baseline = position
             return False

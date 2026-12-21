@@ -28,7 +28,13 @@ OBSERVATION_TOOLS: frozenset[str] = frozenset(
 CONFIRMATION_PROMPTS: dict[str, str] = {
     "delete_file": "I am about to delete '{path}'. Say yes to confirm.",
     "send_whatsapp": "I am about to send a WhatsApp message to '{contact}'. Say yes to confirm.",
+    "add_calendar_event": "I am about to add '{title}' to your Google Calendar. Say yes to confirm.",
 }
+
+# system_control actions that disrupt the session or the machine.
+DESTRUCTIVE_SYSTEM_ACTIONS: frozenset[str] = frozenset(
+    {"shutdown", "restart", "reboot", "sleep", "hibernate", "lock", "lock_pc", "sign_out", "logoff", "power_off"}
+)
 
 
 def _schema(name: str, description: str, properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
@@ -143,6 +149,11 @@ def _actions():
 
 def needs_confirmation(name: str, args: dict[str, Any]) -> str | None:
     """Return the question to ask the user, or None when the tool is safe to run."""
+    if name == "system_control":
+        action = str(args.get("action", "")).strip().lower()
+        if action in DESTRUCTIVE_SYSTEM_ACTIONS:
+            return f"I am about to run '{action}' on your PC. Say yes to confirm."
+        return None
     if name not in CONFIRMATION_PROMPTS:
         return None
     if name == "send_whatsapp" and not bool(args.get("send_now")):

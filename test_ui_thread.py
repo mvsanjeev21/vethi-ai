@@ -10,8 +10,10 @@ logic without opening a window.
 
 from __future__ import annotations
 
+import ctypes
 import threading
 import time
+import types
 import unittest
 from unittest.mock import patch
 
@@ -194,6 +196,72 @@ class HeadlessTests(unittest.TestCase):
         self.thread.stop()
         self.thread.stop()
         self.assertFalse(self.thread.is_running)
+
+
+class FakeDpiApi:
+    """Stands in for user32/shcore so the fallback chain can be exercised."""
+
+    def __init__(self, context: str = "ok", shcore: str = "ok", legacy: str = "ok") -> None:
+        self.calls: list[str] = []
+        self._behaviour = {"context": context, "shcore": shcore, "legacy": legacy}
+
+    def _run(self, name: str, result=1):
+        self.calls.append(name)
+        if self._behaviour[name] == "raise":
+            raise OSError(f"{name} unavailable")
+        return result
+
+    def SetProcessDpiAwarenessContext(self, _value):
+        return self._run("context")
+
+    def SetProcessDPIAware(self):
+        return self._run("legacy")
+
+
+class FakeShcore:
+    def __init__(self, owner: FakeDpiApi) -> None:
+        self._owner = owner
+
+    def SetProcessDpiAwareness(self, level: int):
+        self._owner.calls.append(f"shcore:{level}")
+        if self._owner._behaviour["shcore"] == "raise":
+            raise OSError("shcore unavailable")
+        return 0
+
+
+class DpiAwarenessTests(unittest.TestCase):
+    def _enable(self, api: FakeDpiApi) -> bool:
+        windll = types.SimpleNamespace(user32=api, shcore=FakeShcore(api))
+        with patch.object(ui, "sys", types.SimpleNamespace(platform="win32")):
+            with patch.object(ctypes, "windll", windll, create=True):
+                return ui.enable_dpi_awareness()
+
+    def test_noop_off_windows(self) -> None:
+        with patch.object(ui, "sys", types.SimpleNamespace(platform="linux")):
+            self.assertFalse(ui.enable_dpi_awareness())
+
+    def test_prefers_per_monitor_v2(self) -> None:
+        api = FakeDpiApi()
+        self.assertTrue(self._enable(api))
+        self.assertEqual(api.calls, ["context"])
+
+    def test_falls_back_to_shcore(self) -> None:
+        api = FakeDpiApi(context="raise")
+        self.assertTrue(self._enable(api))
+        self.assertEqual(api.calls, ["context", "shcore:2"])
+
+    def test_falls_back_to_the_legacy_api(self) -> None:
+        api = FakeDpiApi(context="raise", shcore="raise")
+        self.assertTrue(self._enable(api))
+        self.assertEqual(api.calls, ["context", "shcore:2", "legacy"])
+
+    def test_reports_failure_when_every_api_raises(self) -> None:
+        api = FakeDpiApi(context="raise", shcore="raise", legacy="raise")
+        self.assertFalse(self._enable(api))
+
+    def test_never_raises_when_ctypes_has_no_windll(self) -> None:
+        with patch.object(ui, "sys", types.SimpleNamespace(platform="win32")):
+            self.assertFalse(ui.enable_dpi_awareness())
 
 
 if __name__ == "__main__":

@@ -349,5 +349,54 @@ class HeadlessWindowTests(unittest.TestCase):
         self.assertFalse(view.is_open)
 
 
+class RecordingWidget(FakeWidget):
+    """FakeWidget that remembers configure() kwargs so backgrounds can be checked."""
+
+    def configure(self, **kwargs) -> None:
+        self.kwargs.update(kwargs)
+
+
+class RecordingTkModule(FakeTkModule):
+    def Toplevel(self, master=None, **kwargs) -> RecordingWidget:
+        window = RecordingWidget("toplevel", master=master, **kwargs)
+        self.toplevels.append(window)
+        return window
+
+    def Canvas(self, master=None, **kwargs) -> RecordingWidget:
+        return RecordingWidget("canvas", master=master, **kwargs)
+
+
+class PillColourKeyTests(unittest.TestCase):
+    """The pill must never leave an opaque #010203 block on screen."""
+
+    def setUp(self) -> None:
+        self.fake_tk = RecordingTkModule()
+        patcher = patch.object(overlay, "tk", self.fake_tk)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.view = overlay.VethiOverlay()
+        self.root = self.fake_tk.Tk()
+
+    def test_failed_colour_key_paints_the_pill_card(self) -> None:
+        self.view._enable_colour_key = lambda _window: False
+        layer = self.view._make_pill_layer(self.root, 1920)
+
+        self.assertFalse(layer["colour_key"])
+        self.assertEqual(layer["window"].kwargs.get("bg"), overlay.PILL_BG)
+        self.assertEqual(layer["canvas"].kwargs.get("bg"), overlay.PILL_BG)
+
+    def test_working_colour_key_keeps_transparency(self) -> None:
+        self.view._enable_colour_key = lambda _window: True
+        layer = self.view._make_pill_layer(self.root, 1920)
+
+        self.assertTrue(layer["colour_key"])
+        self.assertNotEqual(layer["window"].kwargs.get("bg"), overlay.PILL_BG)
+
+    def test_pill_stays_top_centre(self) -> None:
+        self.view._enable_colour_key = lambda _window: True
+        self.view._make_pill_layer(self.root, 1920)
+        self.assertEqual(len(self.fake_tk.toplevels), 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

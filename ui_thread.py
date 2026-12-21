@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import queue
+import sys
 import threading
 from typing import Any, Callable
 
@@ -37,6 +38,44 @@ POLL_MS = 16
 START_TIMEOUT = 4.0
 CALL_TIMEOUT = 6.0
 STOP_TIMEOUT = 3.0
+
+_DPI_CONTEXT_PER_MONITOR_V2 = -4
+
+
+def enable_dpi_awareness() -> bool:
+    """Make the process DPI aware on Windows before the first window exists.
+
+    A 96 DPI process gets its coordinates virtualised by Windows, which makes the
+    overlay and the humanoid window blurry or mis-sized at 125%-150% scaling.
+    Tries Per-Monitor V2 first, then system DPI awareness, then the legacy API.
+    Returns True when an API accepted the call; always False off Windows.
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+    except Exception:  # pragma: no cover - ctypes is always available
+        return False
+
+    attempts = (
+        (
+            "per-monitor-v2",
+            lambda: ctypes.windll.user32.SetProcessDpiAwarenessContext(
+                ctypes.c_void_p(_DPI_CONTEXT_PER_MONITOR_V2)
+            ),
+        ),
+        ("system", lambda: ctypes.windll.shcore.SetProcessDpiAwareness(2)),
+        ("legacy", lambda: ctypes.windll.user32.SetProcessDPIAware()),
+    )
+    for label, attempt in attempts:
+        try:
+            attempt()
+        except Exception:
+            continue
+        log.info("DPI awareness enabled (%s).", label)
+        return True
+    log.debug("DPI awareness unavailable; continuing at the system scaling.")
+    return False
 
 
 class UiThread:
@@ -148,6 +187,7 @@ class UiThread:
 
     # -- internals ----------------------------------------------------------
     def _run(self) -> None:  # pragma: no cover - needs a display
+        enable_dpi_awareness()
         try:
             root = tk.Tk()
         except Exception as exc:

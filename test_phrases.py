@@ -167,5 +167,34 @@ class SttPromptTests(unittest.TestCase):
                 self.assertIn(app, prompt)
 
 
+class SpeechGateTests(unittest.TestCase):
+    """A single click must not become a paid Whisper call."""
+
+    def test_one_frame_is_rejected(self) -> None:
+        self.assertFalse(voice_engine.has_enough_speech(1, config.SAMPLE_RATE))
+
+    def test_one_long_frame_is_still_rejected(self) -> None:
+        self.assertFalse(voice_engine.has_enough_speech(1, int(0.5 * config.SAMPLE_RATE)))
+
+    def test_two_tiny_frames_are_rejected(self) -> None:
+        self.assertFalse(voice_engine.has_enough_speech(2, int(0.02 * config.SAMPLE_RATE)))
+
+    def test_a_spoken_word_passes(self) -> None:
+        self.assertTrue(voice_engine.has_enough_speech(3, int(0.2 * config.SAMPLE_RATE)))
+
+    def test_stop_still_clears_both_gates(self) -> None:
+        stop = [0.0] * int(0.15 * config.SAMPLE_RATE)  # roughly "stop"
+        self.assertTrue(voice_engine.meets_minimum_duration(stop, config.SAMPLE_RATE))
+        self.assertTrue(voice_engine.has_enough_speech(3, len(stop)))
+
+    def test_thresholds_are_smaller_than_a_short_command(self) -> None:
+        self.assertLessEqual(config.MIN_SPEECH_FRAMES, 3)
+        self.assertLess(config.MIN_ACTIVE_SPEECH_SECONDS, config.MIN_AUDIO_SECONDS)
+
+    def test_explicit_sample_rate(self) -> None:
+        self.assertTrue(voice_engine.has_enough_speech(2, 1600, sr=16000))  # 0.1 s
+        self.assertFalse(voice_engine.has_enough_speech(2, 800, sr=16000))  # 0.05 s
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
