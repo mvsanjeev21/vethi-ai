@@ -1,0 +1,7 @@
+{
+  "_comment": "Personal speech dictionary. Copy to speech_corrections.json (gitignored) and edit. Rules are whole-phrase only, so 'replay mode' never rewrites an unrelated word.",
+  "corrections": [
+    {"misheard": "replay mode", "intended": "reply mode"},
+    {"misheard": "g mail", "intended": "gmail"}
+  ]
+}

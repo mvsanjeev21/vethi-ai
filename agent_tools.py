@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import config
+
 # Tools that only read the environment; the loop reports them as SCANNING.
 OBSERVATION_TOOLS: frozenset[str] = frozenset(
     {
@@ -128,6 +130,12 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "list_learned_knowledge",
         "Read back the learned rules, custom routines and recent corrections. kind is all, rules, routines or corrections.",
         {"kind": _STR},
+    ),
+    _schema(
+        "save_speech_correction",
+        "Teach a speech-to-text correction, e.g. misheard 'replay mode' really means 'reply mode'.",
+        {"misheard": _STR, "intended": _STR},
+        ["misheard", "intended"],
     ),
     _schema(
         "delete_learned_rule",
@@ -316,6 +324,16 @@ def dispatch(name: str, args: dict[str, Any], memory_store: Any = None) -> str:
             if memory_store is None:
                 return "ERROR: memory store unavailable."
             return _describe_learned(memory_store, str(args.get("kind", "all")))
+        if name == "save_speech_correction":
+            heard = str(args.get("misheard", "")).strip()
+            meant = str(args.get("intended", "")).strip()
+            if not heard or not meant:
+                return "ERROR: save_speech_correction needs the misheard and the intended text."
+            try:
+                config.save_speech_correction(heard, meant)
+            except Exception as exc:
+                return f"ERROR: could not save the correction ({exc})."
+            return f"Speech correction saved: '{heard}' now means '{meant}'."
         if name == "delete_learned_rule":
             if memory_store is None:
                 return "ERROR: memory store unavailable."

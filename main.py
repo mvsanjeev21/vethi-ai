@@ -222,6 +222,20 @@ def _classify_confirmation(text: str) -> str:
     return "unclear"
 
 
+def _refresh_stt_terms(memory: MemoryStore | None) -> None:
+    """Feed custom routine names into the Whisper prompt vocabulary."""
+    terms: list[str] = []
+    if memory is not None:
+        try:
+            terms = [str(row["trigger_phrase"]) for row in memory.list_custom_routines()]
+        except Exception as exc:
+            log.warning("Could not read routines for the STT prompt: %s", exc)
+    try:
+        voice_engine.set_dynamic_stt_terms(terms)
+    except Exception as exc:
+        log.warning("Could not update the STT vocabulary: %s", exc)
+
+
 class VethiAssistant:
     def __init__(self, announce: bool = True) -> None:
         self.stop_event = threading.Event()
@@ -698,7 +712,13 @@ class VethiAssistant:
             if intent == "save_routine":
                 memory.save_custom_routine(target, message)
                 log.info("DECISION routine_saved: trigger=%r instruction=%r", target, message)
+                _refresh_stt_terms(memory)
                 return f"Got it. When you say {target}, I will {message}."
+            if intent == "speech_fix":
+                config.save_speech_correction(target, message)
+                log.info("DECISION speech_fix_saved: %r -> %r", target, message)
+                _refresh_stt_terms(memory)
+                return f"Learned. I will hear {message} when you say {target}."
             if intent == "delete_rule":
                 if target == "routine":
                     removed = memory.delete_custom_routine(message)
@@ -748,7 +768,7 @@ class VethiAssistant:
         elif intent_name == "close_humanoid":
             self.close_humanoid()
             reply = "Back to the compact view."
-        elif intent_name in {"save_rule", "save_routine", "delete_rule", "list_learned"}:
+        elif intent_name in {"save_rule", "save_routine", "delete_rule", "list_learned", "speech_fix"}:
             reply = self._handle_learning_intent(intent_data, memory)
         else:
             try:
@@ -844,6 +864,7 @@ class VethiAssistant:
         threading.Thread(target=app_registry.load_index, name="vethi-app-preload", daemon=True).start()
         db_path = Path(getattr(config, "MEMORY_DB_PATH", Path(config.BASE_DIR) / "vedhi_memory.db"))
         memory = MemoryStore(db_path=db_path)
+        _refresh_stt_terms(memory)
 
         try:
             self._set_state("listening", "Listening")

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -138,6 +140,12 @@ MIN_ACTIVE_SPEECH_SECONDS: float = 0.08
 FOLLOW_UP_WINDOW_SECONDS: float = 25.0
 
 VOICE_PROFILE_PATH: Path = BASE_DIR / "owner_voice.npy"
+VOICE_PROFILE_META_PATH: Path = BASE_DIR / "owner_voice_meta.json"
+# Personal speech dictionary: gitignored, hot-reloaded, merged over SPEECH_CORRECTIONS.
+SPEECH_CORRECTIONS_FILE: Path = BASE_DIR / "speech_corrections.json"
+SPEECH_CORRECTIONS_EXAMPLE: Path = BASE_DIR / "speech_corrections.example.json"
+# Groq Whisper accepts a 224-token prompt; stay well under it.
+STT_PROMPT_TOKEN_BUDGET: int = 180
 VOICE_SIMILARITY_THRESHOLD: float = 0.72
 
 MEMORY_DB_PATH: Path = BASE_DIR / "vedhi_memory.db"
@@ -300,3 +308,103 @@ def setup_logging(level: int = logging.INFO) -> logging.Logger:
 
     return logger
 
+
+# -- personal speech dictionary -------------------------------------------
+_CORRECTIONS_CACHE: dict[str, object] = {"mtime": None, "rules": []}
+
+
+def estimate_tokens(text: str) -> int:
+    """Deliberately pessimistic token estimate (~3 chars per token)."""
+    return int(len(str(text or "")) / 3) + 1
+
+
+def load_speech_corrections(path: Path | None = None) -> list[tuple[str, str]]:
+    """Whole-phrase (misheard, intended) rules from the personal dictionary.
+
+    Returns regex patterns with word boundaries so a rule for "replay mode"
+    can never rewrite an unrelated word. Cached by mtime for hot reload.
+    """
+    target = Path(path or SPEECH_CORRECTIONS_FILE)
+    try:
+        mtime = target.stat().st_mtime
+    except OSError:
+        _CORRECTIONS_CACHE["mtime"] = None
+        _CORRECTIONS_CACHE["rules"] = []
+        return []
+    if _CORRECTIONS_CACHE["mtime"] == mtime:
+        return list(_CORRECTIONS_CACHE["rules"])  # type: ignore[arg-type]
+    try:
+        payload = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return list(_CORRECTIONS_CACHE["rules"])  # type: ignore[arg-type]
+    entries = payload.get("corrections") if isinstance(payload, dict) else payload
+    rules: list[tuple[str, str]] = []
+    for entry in entries or []:
+        if isinstance(entry, dict):
+            heard = str(entry.get("misheard") or entry.get("pattern") or "").strip()
+            meant = str(entry.get("intended") or entry.get("replacement") or "").strip()
+        elif isinstance(entry, (list, tuple)) and len(entry) == 2:
+            heard, meant = str(entry[0]).strip(), str(entry[1]).strip()
+        else:
+            continue
+        if heard and meant:
+            rules.append((rf"\b{re.escape(heard)}\b", meant))
+    _CORRECTIONS_CACHE["mtime"] = mtime
+    _CORRECTIONS_CACHE["rules"] = rules
+    return list(rules)
+
+
+def save_speech_correction(misheard: str, intended: str, path: Path | None = None) -> Path:
+    """Add or replace one personal correction and drop the cache (hot reload)."""
+    target = Path(path or SPEECH_CORRECTIONS_FILE)
+    heard = " ".join(str(misheard or "").lower().split())
+    meant = " ".join(str(intended or "").split())
+    if not heard or not meant:
+        raise ValueError("A speech correction needs the misheard and the intended text.")
+    data: dict = {"corrections": []}
+    if target.exists():
+        try:
+            loaded = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and isinstance(loaded.get("corrections"), list):
+                data = loaded
+            elif isinstance(loaded, list):
+                data = {"corrections": loaded}
+        except (OSError, ValueError):
+            data = {"corrections": []}
+    kept = [
+        entry
+        for entry in data["corrections"]
+        if not (
+            isinstance(entry, dict)
+            and str(entry.get("misheard", "")).strip().lower() == heard
+        )
+    ]
+    kept.append({"misheard": heard, "intended": meant})
+    data["corrections"] = kept
+    target.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    _CORRECTIONS_CACHE["mtime"] = None
+    _CORRECTIONS_CACHE["rules"] = []
+    return target
+
+
+def build_stt_prompt(dynamic_terms: object = (), budget: int | None = None) -> str:
+    """Whisper prompt built from the core vocabulary plus learned terms.
+
+    Stays strictly under the token budget so a long routine list can never
+    push the request past Groq's 224-token prompt limit.
+    """
+    limit = int(budget if budget is not None else STT_PROMPT_TOKEN_BUDGET)
+    prompt = STT_PROMPT.strip()
+    seen = {prompt.lower()}
+    for term in dynamic_terms or ():  # type: ignore[union-attr]
+        clean = " ".join(str(term or "").split()).strip(",.;:")
+        if not clean or clean.lower() in seen:
+            continue
+        candidate = f"{prompt}, {clean}"
+        if estimate_tokens(candidate) > limit:
+            break
+        prompt = candidate
+        seen.add(clean.lower())
+    while estimate_tokens(prompt) > limit and "," in prompt:
+        prompt = prompt.rsplit(",", 1)[0].rstrip()
+    return prompt.strip().strip(",")

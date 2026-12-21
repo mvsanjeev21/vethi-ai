@@ -7,11 +7,14 @@ import collections
 import difflib
 import hashlib
 import io
+import json
 import os
 import re
+import shutil
 import time
 import uuid
 import wave
+from datetime import datetime, timezone
 from pathlib import Path
 
 import comtypes
@@ -28,6 +31,7 @@ import config
 logger = config.setup_logging()
 
 _GROQ_CLIENT: Groq | None = None
+_DYNAMIC_STT_TERMS: list[str] = []
 _MIXER_READY: bool = False
 
 
@@ -243,6 +247,122 @@ def load_voice_profile(path: Path = config.VOICE_PROFILE_PATH) -> np.ndarray | N
     return np.load(path) if path.exists() else None
 
 
+def average_embeddings(embeddings: list[np.ndarray] | tuple[np.ndarray, ...]) -> np.ndarray:
+    """L2-normalise every sample, average them and re-normalise the centroid."""
+    vectors = [np.asarray(item, dtype=np.float32).ravel() for item in embeddings]
+    vectors = [vec for vec in vectors if vec.size]
+    if not vectors:
+        raise ValueError("No embeddings to average.")
+    if len({vec.shape[0] for vec in vectors}) != 1:
+        raise ValueError("Embeddings have different dimensions.")
+    stacked = np.stack([vec / max(float(np.linalg.norm(vec)), 1e-9) for vec in vectors])
+    centroid = stacked.mean(axis=0)
+    return (centroid / max(float(np.linalg.norm(centroid)), 1e-9)).astype(np.float32)
+
+
+def merge_embeddings(
+    existing: np.ndarray | None,
+    new: np.ndarray,
+    weight: float = 0.5,
+) -> np.ndarray:
+    """Blend an existing profile with a new one (weight = share of the new voice)."""
+    new_vec = np.asarray(new, dtype=np.float32).ravel()
+    new_vec = new_vec / max(float(np.linalg.norm(new_vec)), 1e-9)
+    if existing is None:
+        return new_vec.astype(np.float32)
+    old_vec = np.asarray(existing, dtype=np.float32).ravel()
+    if old_vec.shape != new_vec.shape:
+        raise ValueError("Existing profile has a different dimension.")
+    old_vec = old_vec / max(float(np.linalg.norm(old_vec)), 1e-9)
+    share = min(max(float(weight), 0.0), 1.0)
+    blended = (1.0 - share) * old_vec + share * new_vec
+    return (blended / max(float(np.linalg.norm(blended)), 1e-9)).astype(np.float32)
+
+
+def backup_voice_profile(path: Path = config.VOICE_PROFILE_PATH) -> Path | None:
+    """Copy owner_voice.npy to owner_voice.npy.bak before it is overwritten."""
+    source = Path(path)
+    if not source.exists():
+        return None
+    backup = Path(str(source) + ".bak")
+    shutil.copy2(source, backup)
+    return backup
+
+
+def recommend_threshold(scores: list[float] | tuple[float, ...]) -> float:
+    """Suggest a similarity threshold from the self-scores of the enrolled samples."""
+    values = [float(score) for score in scores if score is not None]
+    if not values:
+        return float(getattr(config, "VOICE_SIMILARITY_THRESHOLD", 0.72))
+    return round(max(0.55, min(0.92, min(values) - 0.05)), 3)
+
+
+def write_voice_meta(
+    sample_count: int,
+    recommended_threshold: float,
+    path: Path | None = None,
+) -> Path:
+    target = Path(path or config.VOICE_PROFILE_META_PATH)
+    payload = {
+        "profile": Path(config.VOICE_PROFILE_PATH).name,
+        "sample_count": int(sample_count),
+        "recommended_threshold": round(float(recommended_threshold), 3),
+        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return target
+
+
+def read_voice_meta(path: Path | None = None) -> dict:
+    """Metadata for the enrolled profile; empty when only owner_voice.npy exists."""
+    target = Path(path or config.VOICE_PROFILE_META_PATH)
+    try:
+        payload = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def set_dynamic_stt_terms(terms: object) -> None:
+    """Routine names and learned words to bias Whisper towards."""
+    _DYNAMIC_STT_TERMS.clear()
+    for term in terms or ():  # type: ignore[union-attr]
+        clean = " ".join(str(term or "").split()).strip(",.;:")
+        if clean and clean.lower() not in {item.lower() for item in _DYNAMIC_STT_TERMS}:
+            _DYNAMIC_STT_TERMS.append(clean)
+
+
+def dynamic_stt_terms() -> list[str]:
+    """Routine names plus the intended side of the personal speech dictionary."""
+    terms = list(_DYNAMIC_STT_TERMS)
+    try:
+        terms.extend(replacement for _pattern, replacement in config.load_speech_corrections())
+    except Exception:  # pragma: no cover - defensive
+        pass
+    return terms
+
+
+def measure_ambient_noise(seconds: float = 2.0, device: int | None = None) -> float:
+    """RMS of the room while nobody speaks, used to sanity-check the mic level."""
+    if device is None:
+        device = getattr(config, "MIC_DEVICE_INDEX", None)
+    levels: list[float] = []
+
+    def callback(indata, _frames, _time, _status):
+        levels.append(float(np.sqrt(np.mean(indata ** 2))))
+
+    with sd.InputStream(
+        device=device,
+        channels=config.CHANNELS,
+        samplerate=config.SAMPLE_RATE,
+        callback=callback,
+    ):
+        sd.sleep(int(max(0.5, float(seconds)) * 1000))
+    if not levels:
+        return 0.0
+    return float(sum(levels) / len(levels))
+
+
 def verify_speaker(
     audio: np.ndarray,
     profile: np.ndarray | None = None,
@@ -291,7 +411,12 @@ def correct_speech_text(text: str) -> str:
     result = (text or "").strip()
     if not result:
         return ""
-    for pattern, replacement in getattr(config, "SPEECH_CORRECTIONS", []):
+    rules = list(getattr(config, "SPEECH_CORRECTIONS", []))
+    try:
+        rules.extend(config.load_speech_corrections())
+    except Exception:  # pragma: no cover - defensive
+        pass
+    for pattern, replacement in rules:
         result = re.sub(pattern, replacement, result, flags=re.IGNORECASE)
     return result.strip()
 
@@ -305,7 +430,7 @@ def transcribe_audio(audio: np.ndarray) -> str:
             model=config.GROQ_STT_MODEL,
             file=("audio.wav", wav_bytes, "audio/wav"),
             language=config.STT_LANGUAGE,
-            prompt=config.STT_PROMPT,
+            prompt=config.build_stt_prompt(dynamic_stt_terms()),
             response_format="text",
         )
         raw = response.strip() if isinstance(response, str) else str(response).strip()

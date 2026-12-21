@@ -41,9 +41,19 @@ def _strip_punctuation(text: str) -> str:
     return " ".join(re.sub(r"[^\w\s+]", " ", str(text or "").lower()).split())
 
 
+def _speech_correction_rules() -> list[tuple[str, str]]:
+    """Built-in mishear fixes plus the hot-reloaded personal dictionary."""
+    rules = list(getattr(config, "SPEECH_CORRECTIONS", []))
+    try:
+        rules.extend(config.load_speech_corrections())
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("Could not load personal speech corrections: %s", exc)
+    return rules
+
+
 def _correct_text(text: str) -> str:
     result = (text or "").strip()
-    for pattern, replacement in getattr(config, "SPEECH_CORRECTIONS", []):
+    for pattern, replacement in _speech_correction_rules():
         result = re.sub(pattern, replacement, result, flags=re.IGNORECASE)
     return result.strip()
 
@@ -211,6 +221,31 @@ def _match_learning_phrase(raw: str, clean: str) -> dict[str, Any] | None:
                 "reply": f"Forgetting that {kind}.",
             }
 
+    # "when I say <misheard> I mean <intended>" -> personal speech dictionary.
+    match = re.match(r"^when i say\s+(.+?)\s+i mean\s+(.+)$", low)
+    if match:
+        heard = match.group(1).strip(" ,.:;")
+        meant = match.group(2).strip(" ,.:;")
+        if heard and meant:
+            return {
+                "intent": "speech_fix",
+                "target": heard,
+                "message": meant,
+                "reply": f"Got it. When you say {heard}, I will hear {meant}.",
+            }
+
+    match = re.match(r"^speech fix\s+(.+?)\s+to\s+(.+)$", clean)
+    if match:
+        heard = match.group(1).strip(" .")
+        meant = match.group(2).strip(" .")
+        if heard and meant:
+            return {
+                "intent": "speech_fix",
+                "target": heard,
+                "message": meant,
+                "reply": f"Got it. When you say {heard}, I will hear {meant}.",
+            }
+
     # "when I say <trigger>, <instruction>" -> custom routine.
     if " i mean " not in low:
         match = re.match(r"^when i say\s+(.+?)\s*(?:,|:|\bthen\b)\s*(.+)$", low)
@@ -263,6 +298,7 @@ def _match_learning_phrase(raw: str, clean: str) -> dict[str, Any] | None:
 
 def try_local_shortcut(text: str) -> dict[str, Any] | None:
     """Instant zero-API matcher for common commands to minimize latency & preserve Groq quota."""
+    original = str(text or "").strip()
     corrected = _correct_text(text)
     raw = corrected.strip()
     clean = _strip_punctuation(raw)
@@ -280,7 +316,9 @@ def try_local_shortcut(text: str) -> dict[str, Any] | None:
     if clean in {"normal view", "back to normal view", "normal mode"}:
         return {"intent": "close_humanoid", "reply": "Back to the compact view."}
 
-    learning = _match_learning_phrase(raw, clean)
+    # Teaching phrases are read from the raw transcript: "when I say replay mode
+    # I mean reply mode" must not be pre-corrected into "reply mode".
+    learning = _match_learning_phrase(original, _strip_punctuation(original))
     if learning is not None:
         return learning
 

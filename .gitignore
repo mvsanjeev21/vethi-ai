@@ -16,3 +16,7 @@ __pycache__/
 venv/
 .venv/
 *.pyc
+# Personal training artifacts (local only)
+speech_corrections.json
+owner_voice_meta.json
+owner_voice.npy.bak
