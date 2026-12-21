@@ -17,6 +17,7 @@ psutil
 screen-brightness-control
 pycaw
 comtypes
+pywin32
 pypdf
 python-docx
 google-api-python-client

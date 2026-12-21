@@ -243,7 +243,7 @@ def add_calendar_event(
     duration_minutes: int = 60,
 ) -> str:
     """Create a Google Calendar event from natural text."""
-    clean_title = (title or "").strip() or "Vedhi AI Reminder"
+    clean_title = (title or "").strip() or "VETHI AI Reminder"
     parsed = parse_event_datetime(datetime_text, duration_minutes=duration_minutes)
     if parsed is None:
         return f"I couldn't understand the date or time '{datetime_text}'. Please repeat with a clear date and time."

@@ -309,6 +309,10 @@ class MemoryStore:
         return [dict(r) for r in rows]
 
     def build_memory_context(self) -> str:
+        """Build the LLM context from facts and contacts.
+
+        Phone numbers are deliberately omitted: this text is sent to a remote model.
+        """
         lines: list[str] = []
         facts = self.list_facts()[:15]
         contacts = self.list_contacts()[:15]
@@ -323,7 +327,6 @@ class MemoryStore:
             for c in contacts:
                 alias_part = f" (alias: {c['alias']})" if c["alias"] else ""
                 app_part = f" [{c['app']}]" if c["app"] else ""
-                phone_part = f" {c['phone']}" if c["phone"] else ""
-                lines.append(f"- {c['name']}{alias_part}{phone_part}{app_part}")
+                lines.append(f"- {c['name']}{alias_part}{app_part}")
 
         return "\n".join(lines) if lines else "No saved facts or contacts yet."

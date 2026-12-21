@@ -49,6 +49,7 @@ INTENT_NAMES: list[str] = [
     "briefing",
     "calendar_add",
     "gmail_check",
+    "gmail_draft",
     "whatsapp_draft",
     "whatsapp_send",
     "linkedin_draft",
@@ -227,7 +228,7 @@ def try_local_shortcut(text: str) -> dict[str, Any] | None:
             "chat",
             target="about",
             reply=(
-                "I am Vethi AI, your personal Windows assistant. I can open any app on your laptop, "
+                "I am VETHI AI, your personal Windows assistant. I can open any app on your laptop, "
                 "send fast WhatsApp messages, search the web and YouTube, ask AI apps like Claude or ChatGPT, "
                 "control volume and windows, check Gmail and Calendar, read your screen, and give your daily briefing."
             ),
@@ -477,6 +478,35 @@ def try_local_shortcut(text: str) -> dict[str, Any] | None:
         q = m_google.group(1).strip(" .")
         return _make_intent("web_search", target="google", message=q, reply=f"Searching Google for {q}.")
 
+    # Draft a Gmail message. Only a draft is created; nothing is ever sent.
+    m_gmail_draft = re.match(
+        r"^(?:draft|write|compose)\s+(?:an?\s+)?email\s+to\s+(\S+@\S+?)"
+        r"(?:\s+(?:about|saying|regarding|with subject)\s+(.+))?$",
+        raw,
+        flags=re.IGNORECASE,
+    )
+    if m_gmail_draft:
+        return _make_intent(
+            "gmail_draft",
+            target=m_gmail_draft.group(1),
+            message=(m_gmail_draft.group(2) or "").strip(" ."),
+            reply="Drafting that Gmail message.",
+        )
+
+    # Open a local file from the safe search folders
+    m_open_file = re.match(
+        r"^(?:open|find|locate)\s+(?:the\s+)?file\s+(?!explorer|manager)(.+)$",
+        raw,
+        flags=re.IGNORECASE,
+    )
+    if m_open_file:
+        return _make_intent(
+            "system_control",
+            target="open_file",
+            message=m_open_file.group(1).strip(" ."),
+            reply="Looking for that file.",
+        )
+
     # Fast local "open <app or website>" (zero API call!)
     m_open = re.match(r"^(?:open|launch|start)\s+([a-z0-9 .+\-]+)$", raw.strip(" .!?"), flags=re.IGNORECASE)
     if m_open:
@@ -533,6 +563,8 @@ def parse_intent(user_text: str, memory_store: MemoryStore | None = None) -> dic
         "- For asking another AI app (Claude, ChatGPT, Gemini, Copilot, Perplexity), use 'ask_ai_app' with target=ai app name and message=prompt.\n"
         "- For web searches (Google, GitHub, Wikipedia, Maps, Reddit), use 'web_search' with target=engine and message=search query.\n"
         "- For daily/morning briefing, use 'briefing'.\n"
+        "- For Gmail drafts, use 'gmail_draft' with target=the recipient email address and message=the body text (or 'Subject|body'); this only creates a draft and never sends.\n"
+        "- To open or find a file inside the user's Desktop/Documents/Downloads, use 'system_control' with target='open_file' and message=the file name.\n"
         "- For YouTube: use 'youtube_search' with message=search query; set target='play' if the user says play/watch/put on a video, else target=''.\n"
         "- For WhatsApp: use 'whatsapp_send' if asked to send a message (set target=contact, message=body); use 'whatsapp_draft' only if asked to draft or unsure.\n"
         f"- Set needs_confirmation={str(require_confirm and not auto_send).lower()} for WhatsApp sends unless it's a risky/destructive action.\n"

@@ -27,7 +27,7 @@ def _env_int_optional(name: str) -> int | None:
     return None
 
 
-ASSISTANT_NAME: str = "Vedhi AI"
+ASSISTANT_NAME: str = "VETHI AI"
 WAKE_WORDS: list[str] = [
     "hey vedhi ai",
     "hey vedhi",
@@ -142,8 +142,8 @@ GOOGLE_SCOPES: list[str] = [
     "https://www.googleapis.com/auth/calendar.events",
 ]
 
-AUTO_SEND_WHATSAPP: bool = True
-REQUIRE_CONFIRM_BEFORE_SEND: bool = False
+AUTO_SEND_WHATSAPP: bool = False
+REQUIRE_CONFIRM_BEFORE_SEND: bool = True
 WHATSAPP_POLL_TIMEOUT: float = 5.0
 WHATSAPP_POLL_INTERVAL: float = 0.15
 

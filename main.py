@@ -59,6 +59,9 @@ EXIT_PHRASES = (
     "exit vedhi", "quit vedhi", "close vedhi", "shut down vedhi",
     "exit vedhi ai", "quit vedhi ai", "close vedhi ai", "shut down vedhi ai",
 )
+# Words that turn the local router's generic stop_exit intent into a full shutdown
+# instead of a pause.
+EXIT_INTENT_WORDS = ("exit", "quit", "shut down")
 
 log = logging.getLogger("vethi.main")
 
@@ -80,7 +83,7 @@ def _configure_logging(console: bool = False) -> None:
 
     root = logging.getLogger()
     root.setLevel(logging.INFO)
-    log_path = Path(getattr(config, "LOG_PATH", Path(config.BASE_DIR) / "vethi.log"))
+    log_path = Path(getattr(config, "LOG_PATH", Path(config.BASE_DIR) / "vedhi_ai.log"))
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
     has_file_handler = any(isinstance(h, logging.FileHandler) for h in root.handlers)
@@ -391,7 +394,12 @@ class VethiAssistant:
     def _load_voice_profile(self) -> None:
         profile_path = Path(getattr(config, "VOICE_PROFILE_PATH", Path(config.BASE_DIR) / "owner_voice.npy"))
         if not profile_path.exists():
-            log.warning("Voice profile missing at %s; voice verification disabled until enrolled.", profile_path)
+            warning = (
+                f"Voice profile '{profile_path.name}' not found. Speaker verification is DISABLED: "
+                "any voice can control VETHI AI. Run enroll_voice.py to fix this."
+            )
+            log.warning(warning)
+            _safe_print(f"[{SHORT_NAME}] WARNING: {warning}")
             self.voice_profile = None
             return
         try:
@@ -423,7 +431,8 @@ class VethiAssistant:
             return False
 
     def _handle_confirmation(self, transcript: str, memory: MemoryStore) -> bool:
-        assert self.pending_intent is not None
+        if self.pending_intent is None:
+            return False
         decision = _classify_confirmation(transcript)
         intent_to_run = self.pending_intent
 
@@ -462,6 +471,25 @@ class VethiAssistant:
             memory.log_command(user_text, intent, str(summary)[:250])
         except Exception as exc:
             log.warning("Could not write command history: %s", exc)
+
+    def _stop_exit(self, command_text: str) -> None:
+        """Honor the local router's stop/exit/quit/goodbye/sleep commands."""
+        norm = _normalize_phrase(command_text)
+        if any(re.search(rf"\b{re.escape(word)}\b", norm) for word in EXIT_INTENT_WORDS):
+            self.speak(f"Closing {APP_TITLE}. Goodbye.")
+            self.stop_event.set()
+            if self.icon is not None:
+                try:
+                    self.icon.stop()
+                except Exception:
+                    pass
+            return
+
+        self.paused = True
+        self.pending_intent = None
+        self.pending_expires_at = 0.0
+        self._set_state("paused", "Paused")
+        self.speak("Going to sleep. Resume from the tray icon or double-click the HUD when you need me.")
 
     def _handle_command(self, command_text: str, memory: MemoryStore) -> None:
         cmd = command_text.strip()
@@ -509,6 +537,11 @@ class VethiAssistant:
 
         intent_name = str(intent_data.get("intent", "unknown"))
         log.info("INTENT: %s -> %s", intent_name, {k: v for k, v in intent_data.items() if k != "reply"})
+
+        if intent_name == "stop_exit":
+            self._safe_log(memory, cmd, "stop_exit", "Voice loop stop/sleep requested.")
+            self._stop_exit(cmd)
+            return
 
         try:
             reply = actions.execute_intent(intent_data, memory_store=memory, confirmed=False)
@@ -644,7 +677,7 @@ def _open_path(path: Path) -> None:
 
 def run_app(console: bool = False, no_tray: bool = False, quiet: bool = False) -> int:
     _configure_logging(console=console)
-    port = int(getattr(config, "SINGLE_INSTANCE_PORT", 47391))
+    port = int(getattr(config, "SINGLE_INSTANCE_PORT", 47652))
     lock = SingleInstanceLock(port)
     if not lock.acquire():
         msg = f"{APP_TITLE} is already running (port {port} in use)."
@@ -654,7 +687,7 @@ def run_app(console: bool = False, no_tray: bool = False, quiet: bool = False) -
 
     assistant = VethiAssistant(announce=not quiet)
     base_dir = Path(getattr(config, "BASE_DIR", Path(__file__).resolve().parent))
-    log_path = Path(getattr(config, "LOG_PATH", base_dir / "vethi.log"))
+    log_path = Path(getattr(config, "LOG_PATH", base_dir / "vedhi_ai.log"))
     ensure_app_icon(base_dir / "vethi_icon.ico")
 
     try:

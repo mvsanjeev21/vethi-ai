@@ -61,8 +61,10 @@ def list_input_devices() -> list[dict]:
 
 def record_utterance(
     max_seconds: float | None = None,
-    device: int | None = config.MIC_DEVICE_INDEX,
+    device: int | None = None,
 ) -> np.ndarray | None:
+    if device is None:
+        device = getattr(config, "MIC_DEVICE_INDEX", None)
     limit_seconds = float(max_seconds if max_seconds is not None else config.MAX_COMMAND_SECONDS)
     audio_buffer: list[np.ndarray] = []
     triggered = False
@@ -381,14 +383,3 @@ def speak(text: str, use_edge: bool = True) -> bool:
         return False
     finally:
         comtypes.CoUninitialize()
-
-
-def save_wav(audio: np.ndarray, path: Path) -> Path:
-    audio = np.clip(audio, -1.0, 1.0)
-    audio_int16 = (audio * 32767).astype(np.int16)
-    with wave.open(str(path), "wb") as wf:
-        wf.setnchannels(config.CHANNELS)
-        wf.setsampwidth(2)
-        wf.setframerate(config.SAMPLE_RATE)
-        wf.writeframes(audio_int16.tobytes())
-    return path

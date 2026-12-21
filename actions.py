@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ctypes
-import json
 import os
 import re
 import shutil
@@ -178,75 +177,6 @@ def youtube_search(query: str, play: bool = False) -> str:
     except Exception as exc:
         logger.error("YouTube search failed: %s", exc)
         return "Sorry, I could not open YouTube search."
-
-
-_UWP_APP_CACHE: dict[str, str] | None = None
-
-
-def _find_start_menu_shortcut(query: str) -> Path | None:
-    q = query.strip().lower()
-    if not q:
-        return None
-    roots = [
-        Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
-        Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
-    ]
-    best_exact: Path | None = None
-    best_partial: Path | None = None
-    for root in roots:
-        if not root.exists():
-            continue
-        for item in root.rglob("*"):
-            if item.suffix.lower() not in {".lnk", ".url"}:
-                continue
-            stem = item.stem.lower()
-            if stem == q:
-                best_exact = item
-                break
-            if q in stem and best_partial is None:
-                best_partial = item
-        if best_exact is not None:
-            return best_exact
-    return best_partial
-
-
-def _find_uwp_app_id(query: str) -> tuple[str, str] | None:
-    global _UWP_APP_CACHE
-    q = query.strip().lower()
-    if not q:
-        return None
-    if _UWP_APP_CACHE is None:
-        _UWP_APP_CACHE = {}
-        try:
-            proc = subprocess.run(
-                [
-                    "powershell",
-                    "-NoProfile",
-                    "-Command",
-                    "Get-StartApps | Select-Object Name,AppID | ConvertTo-Json -Compress",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=6,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                raw = json.loads(proc.stdout)
-                items = raw if isinstance(raw, list) else [raw]
-                for entry in items:
-                    name = str(entry.get("Name", "")).strip()
-                    appid = str(entry.get("AppID", "")).strip()
-                    if name and appid:
-                        _UWP_APP_CACHE[name.lower()] = appid
-        except Exception as exc:
-            logger.warning("UWP app discovery failed: %s", exc)
-
-    if q in _UWP_APP_CACHE:
-        return q, _UWP_APP_CACHE[q]
-    for name, appid in _UWP_APP_CACHE.items():
-        if q in name:
-            return name, appid
-    return None
 
 
 def _wait_for_window(keyword: str, timeout: float = 5.0, interval: float = 0.15) -> Any | None:
@@ -664,6 +594,25 @@ def draft_linkedin_post(topic_or_text: str) -> str:
     return "Drafted your LinkedIn post, copied it to the clipboard, and opened LinkedIn for review."
 
 
+def draft_gmail(target: str, message: str) -> str:
+    """Create a Gmail draft from a recipient and body. Never sends anything."""
+    to_addr = (target or "").strip()
+    body = (message or "").strip()
+
+    if "@" not in to_addr:
+        return "Tell me the email address to draft to, for example 'draft an email to name@example.com about the invoice'."
+
+    subject = ""
+    if "|" in body:
+        subject, body = (part.strip() for part in body.split("|", 1))
+    if not subject:
+        subject = " ".join(body.split()[:8]).strip(" .,:;") or "Message from VETHI AI"
+    if not body:
+        body = subject
+
+    return google_workspace.create_gmail_draft(to_addr, subject, body)
+
+
 def _get_volume_interface():
     speakers = AudioUtilities.GetSpeakers()
     endpoint = getattr(speakers, "EndpointVolume", None)
@@ -893,7 +842,7 @@ def phone_control(action: str, message: str = "") -> str:
                 subprocess.Popen([kde_cli, "--ring"], shell=False)
                 return "Ringing your Android phone via KDE Connect."
             if act == "ping":
-                args = [kde_cli, "--ping-msg", msg or "Hello from Vedhi AI"]
+                args = [kde_cli, "--ping-msg", msg or "Hello from VETHI AI"]
                 subprocess.Popen(args, shell=False)
                 return "Pinged your Android phone."
             if act == "send_sms":
@@ -943,9 +892,11 @@ def execute_intent(
     if intent == "briefing":
         return morning_briefing(memory_store=memory_store)
     if intent == "calendar_add":
-        return google_workspace.add_calendar_event(message or target or "Vedhi AI Reminder", datetime_text)
+        return google_workspace.add_calendar_event(message or target or "VETHI AI Reminder", datetime_text)
     if intent == "gmail_check":
         return google_workspace.check_gmail(max_results=5)
+    if intent == "gmail_draft":
+        return draft_gmail(target, message)
     if intent == "whatsapp_draft":
         return whatsapp_action(target, message, memory_store=memory_store, send_now=False, confirmed=False)
     if intent == "whatsapp_send":

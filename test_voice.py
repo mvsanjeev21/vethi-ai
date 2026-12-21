@@ -37,7 +37,7 @@ def test_offline():
     else:
         print("TTS: FAIL")
     
-    assert not (config.BASE_DIR / "temp_speech.mp3").exists()
+    assert not list(config.BASE_DIR.glob("temp_speech_*.mp3"))
     print("--- Offline Tests Passed ---")
 
 def test_live():

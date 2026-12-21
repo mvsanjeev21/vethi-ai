@@ -32,6 +32,7 @@ IMPORT_NAMES = {
     "screen-brightness-control": "screen_brightness_control",
     "pycaw": "pycaw",
     "comtypes": "comtypes",
+    "pywin32": "pythoncom",
     "pypdf": "pypdf",
     "python-docx": "docx",
     "google-api-python-client": "googleapiclient",
