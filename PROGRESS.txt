@@ -1,0 +1,37 @@
+VETHI AI - FULL UPGRADE SUMMARY (ROUNDS 1, 2 & 3)
+Updated: 2026-12-20 23:16
+Motto: Vethi is our motto! All work stayed strictly local and private (zero keys/tokens leaked).
+
+1. VOICE, SPEED & RELIABILITY
+   - Fuzzy wake word + repeated wake word stripping ("Okay, Vedi.", "Hey Vedi, Hey Vedi.").
+   - 25-second active follow-up conversation window (say multiple commands back-to-back).
+   - Whisper hallucination filter (drops "Thank you." / silence noise).
+   - SPEECH_CORRECTIONS fixes ("Open the cloud" -> "open claude", "Bala Aids J" -> "balaji").
+   - In-memory WAV STT + persistent Groq client + TTS caching (tts_cache/) + faster silence endpoint (0.65s).
+   - Fast smart window polling for WhatsApp auto-send (0.15s interval instead of blind 2.5s sleep).
+
+2. ALL 206 LAPTOP APPS CONNECTED INTERNALLY
+   - app_registry.py + local gitignored app_index.json (zero network calls).
+   - app_connectors.py (NEW in Round 3):
+     * Windows Settings deep links: "wifi settings", "bluetooth settings", "display settings", "sound settings", "battery settings", "update settings", etc.
+     * Spotify URI search: "search spotify for <song>", "play <song> on spotify".
+     * VS Code / Cursor workspace launcher: "open vethi in vscode", "open vethi in cursor".
+     * Telegram quick prep: "telegram send <message>".
+     * Read-only process checks: "running apps", "is chrome running".
+
+3. ANIMATED FLOATING VETHI PIXEL HUD (hud.py)
+   - Always-on-top, draggable mini overlay featuring vethi_avatar.png (symmetrical 32x32 female humanoid pixel art, 512x512 crisp PNG).
+   - Pulsing live neon status ring + "VETHI AI" header + status dot:
+     Emerald = Listening | Cyan = Follow-up Active | Blue = Thinking | Violet = Speaking | Amber = Paused | Red = Confirm
+   - Double-click to Listen Now, right-click for Type Command / Morning Briefing / Hide HUD.
+
+4. LOCAL PRODUCTIVITY TOOLS (tools.py — zero API calls)
+   - Timers, Reminders & Pomodoro ("set a timer for 5 minutes", "remind me in 10 minutes to drink water", "start pomodoro").
+   - Quick Notes ("note buy milk", "read my notes", "clear notes").
+   - Safe AST Calculator ("calculate 125 * 48", "what is 15% of 2400").
+   - Voice Contacts ("save contact Mom 9876543210").
+   - Clipboard ("read clipboard", "copy timestamp") & Folder shortcuts ("open vethi/downloads/desktop/documents folder").
+   - Health Check ("vethi status") & Morning Briefing ("morning briefing").
+
+5. HOW TO LAUNCH
+   - .\venv\Scripts\python.exe main.py

@@ -1,0 +1,739 @@
+"""VETHI AI desktop - Continuous voice loop, tray icon, and single-instance runner."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import re
+import socket
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+import pystray
+from PIL import Image, ImageDraw
+
+import actions
+import app_registry
+import brain
+import config
+import google_workspace
+from hud import VethiHUD
+from memory_store import MemoryStore
+import tools
+import voice_engine
+
+APP_TITLE = "VETHI AI desktop"
+SHORT_NAME = "Vethi AI"
+CONFIRM_TIMEOUT_SECONDS = 25.0
+FOLLOW_UP_WINDOW_SECONDS = float(getattr(config, "FOLLOW_UP_WINDOW_SECONDS", 25.0))
+MAX_SPOKEN_CHARS = 450
+
+ICON_COLORS = {
+    "listening": (16, 185, 129, 255),   # emerald green
+    "paused": (245, 158, 11, 255),      # amber
+    "thinking": (59, 130, 246, 255),    # blue
+    "speaking": (139, 92, 246, 255),    # violet
+    "confirm": (239, 68, 68, 255),      # coral red
+}
+
+YES_PHRASES = (
+    "yes", "yeah", "yep", "sure", "confirm", "confirmed",
+    "send it", "send", "go ahead", "do it", "proceed",
+    "approve", "ok send", "okay send", "ok", "okay",
+)
+NO_PHRASES = (
+    "no", "nope", "cancel", "stop", "abort",
+    "don't", "dont", "never mind", "nevermind",
+    "skip", "leave it", "forget it",
+)
+PAUSE_PHRASES = (
+    "pause listening", "go to sleep", "stop listening", "mute yourself",
+)
+EXIT_PHRASES = (
+    "exit vethi", "quit vethi", "close vethi", "shut down vethi",
+    "exit vethi ai", "quit vethi ai", "close vethi ai", "shut down vethi ai",
+    "exit vedhi", "quit vedhi", "close vedhi", "shut down vedhi",
+    "exit vedhi ai", "quit vedhi ai", "close vedhi ai", "shut down vedhi ai",
+)
+
+log = logging.getLogger("vethi.main")
+
+
+def _safe_print(msg: str) -> None:
+    if sys.stdout is not None:
+        try:
+            print(msg, flush=True)
+        except Exception:
+            pass
+
+
+def _configure_logging(console: bool = False) -> None:
+    if hasattr(config, "setup_logging"):
+        try:
+            config.setup_logging()
+        except Exception:
+            pass
+
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    log_path = Path(getattr(config, "LOG_PATH", Path(config.BASE_DIR) / "vethi.log"))
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    has_file_handler = any(isinstance(h, logging.FileHandler) for h in root.handlers)
+    if not has_file_handler:
+        fh = logging.FileHandler(log_path, encoding="utf-8")
+        fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+        root.addHandler(fh)
+
+    if console and sys.stdout is not None:
+        has_stream = any(
+            isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler)
+            for h in root.handlers
+        )
+        if not has_stream:
+            sh = logging.StreamHandler(sys.stdout)
+            sh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+            root.addHandler(sh)
+
+
+def make_tray_image(state: str = "listening", size: int = 64) -> Image.Image:
+    color = ICON_COLORS.get(state, ICON_COLORS["listening"])
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    pad = max(2, size // 16)
+    draw.ellipse((pad, pad, size - pad, size - pad), fill=color)
+    # Minimal centered white "V" mark for VETHI AI desktop
+    draw.line(
+        [(size * 0.30, size * 0.33), (size * 0.50, size * 0.70), (size * 0.70, size * 0.33)],
+        fill=(255, 255, 255, 255),
+        width=max(3, size // 10),
+        joint="curve",
+    )
+    return img
+
+
+def ensure_app_icon(path: Path) -> Path:
+    if not path.exists():
+        img = make_tray_image("listening", size=128)
+        img.save(path, format="ICO", sizes=[(16, 16), (32, 32), (48, 48), (64, 64)])
+    return path
+
+
+class SingleInstanceLock:
+    def __init__(self, port: int) -> None:
+        self.port = int(port)
+        self._sock: Optional[socket.socket] = None
+
+    def acquire(self) -> bool:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        try:
+            sock.bind(("127.0.0.1", self.port))
+            sock.listen(1)
+            self._sock = sock
+            return True
+        except OSError:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            return False
+
+    def release(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+
+def _has_audio(audio: Any) -> bool:
+    if audio is None:
+        return False
+    size = getattr(audio, "size", None)
+    if size is not None:
+        return int(size) > 0
+    try:
+        return len(audio) > 0
+    except TypeError:
+        return False
+
+
+def _unpack_audio(raw: Any) -> Any:
+    if isinstance(raw, (tuple, list)):
+        return raw[0] if raw else None
+    return raw
+
+
+def _unpack_verify(raw: Any) -> tuple[bool, Optional[float]]:
+    if isinstance(raw, (tuple, list)):
+        ok = bool(raw[0])
+        score = float(raw[1]) if len(raw) > 1 and isinstance(raw[1], (int, float)) else None
+        return ok, score
+    return bool(raw), None
+
+
+def _strip_wake_words(text: str) -> str:
+    cleaned = text.strip()
+    wake_words = sorted(getattr(config, "WAKE_WORDS", ["vethi", "hey vethi"]), key=len, reverse=True)
+    for word in wake_words:
+        pattern = rf"^(?:hey\s+|hi\s+|ok\s+|okay\s+|hello\s+)?{re.escape(word.strip())}[\s,.:;!?-]*"
+        updated = re.sub(pattern, "", cleaned, count=1, flags=re.IGNORECASE).strip()
+        if updated != cleaned:
+            return updated
+    return cleaned
+
+
+def _unpack_wake(raw: Any, raw_text: str) -> tuple[bool, str]:
+    if isinstance(raw, (tuple, list)):
+        matched = bool(raw[0])
+        rem = str(raw[1]).strip() if len(raw) > 1 and raw[1] is not None else _strip_wake_words(raw_text)
+        return matched, rem
+    matched = bool(raw)
+    return matched, (_strip_wake_words(raw_text) if matched else "")
+
+
+def _normalize_phrase(text: str) -> str:
+    norm = re.sub(r"[^a-z0-9'\s]", " ", text.lower())
+    return re.sub(r"\s+", " ", norm).strip()
+
+
+def _classify_confirmation(text: str) -> str:
+    norm = _normalize_phrase(text)
+    if not norm:
+        return "unclear"
+    # Check "no" first so safety always wins on mixed phrases.
+    if norm in NO_PHRASES or any(norm.startswith(p + " ") for p in NO_PHRASES):
+        return "no"
+    if norm in YES_PHRASES or any(norm.startswith(p + " ") for p in YES_PHRASES):
+        return "yes"
+    return "unclear"
+
+
+class VethiAssistant:
+    def __init__(self, announce: bool = True) -> None:
+        self.stop_event = threading.Event()
+        self.force_listen_event = threading.Event()
+        self.paused = False
+        self.announce = announce
+
+        self.state = "listening"
+        self.status_text = "Starting..."
+        self.icon: Optional[pystray.Icon] = None
+
+        self.voice_profile: Any = None
+        self.pending_intent: Optional[dict[str, Any]] = None
+        self.pending_expires_at: float = 0.0
+        self.active_until: float = 0.0
+        self._speak_lock = threading.Lock()
+        self._worker: Optional[threading.Thread] = None
+        self.hud: Optional[VethiHUD] = None
+        tools.set_notify_callback(self.speak)
+
+    def get_hud_state(self) -> tuple[str, str]:
+        if self.state == "listening" and self.in_follow_up_window():
+            return "followup", "Follow-up Active"
+        return self.state, self.status_text
+
+    def attach_hud(self, hud: VethiHUD) -> None:
+        self.hud = hud
+
+    def attach_icon(self, icon: pystray.Icon) -> None:
+        self.icon = icon
+        self._refresh_icon()
+
+    def _set_state(self, state: str, label: str) -> None:
+        self.state = state
+        self.status_text = label
+        self._refresh_icon()
+
+    def _refresh_icon(self) -> None:
+        if self.icon is None:
+            return
+        try:
+            self.icon.icon = make_tray_image(self.state)
+            self.icon.title = f"{APP_TITLE} - {self.status_text}"
+            self.icon.update_menu()
+        except Exception:
+            pass
+
+    def speak(self, text: str) -> None:
+        msg = str(text or "").strip()
+        if not msg:
+            return
+        spoken = msg if len(msg) <= MAX_SPOKEN_CHARS else msg[: MAX_SPOKEN_CHARS - 3].rsplit(" ", 1)[0] + "... Details are in the log."
+        log.info("SPEAK: %s", msg)
+        _safe_print(f"[{SHORT_NAME}] {msg}")
+
+        with self._speak_lock:
+            self._set_state("speaking", "Speaking...")
+            try:
+                voice_engine.speak(spoken)
+            except Exception as exc:
+                log.exception("TTS failed: %s", exc)
+            finally:
+                if self.stop_event.is_set():
+                    self._set_state("paused", "Stopping...")
+                elif self.paused:
+                    self._set_state("paused", "Paused")
+                elif self.pending_intent is not None:
+                    self._set_state("confirm", "Waiting for yes/no")
+                else:
+                    self._set_state("listening", "Listening")
+        time.sleep(0.12)
+
+    def start_follow_up_window(self) -> None:
+        self.active_until = time.monotonic() + FOLLOW_UP_WINDOW_SECONDS
+
+    def in_follow_up_window(self) -> bool:
+        return time.monotonic() < self.active_until
+
+    def run_text_command_async(self, text: str) -> None:
+        cmd = (text or "").strip()
+        if not cmd:
+            return
+
+        def _worker() -> None:
+            db_path = Path(getattr(config, "MEMORY_DB_PATH", Path(config.BASE_DIR) / "vedhi_memory.db"))
+            memory = MemoryStore(db_path=db_path)
+            try:
+                self._handle_command(cmd, memory)
+            finally:
+                try:
+                    memory.close()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_worker, name="vethi-text-cmd", daemon=True).start()
+
+    def refresh_apps_async(self) -> None:
+        def _worker() -> None:
+            try:
+                idx = app_registry.refresh_index()
+                self.speak(f"Connected {len(idx)} laptop applications.")
+            except Exception as exc:
+                log.exception("App index refresh failed: %s", exc)
+                self.speak("Could not refresh app index.")
+
+        threading.Thread(target=_worker, name="vethi-app-refresh", daemon=True).start()
+
+    def prompt_text_command(self) -> None:
+        def _worker() -> None:
+            try:
+                import tkinter as tk
+                from tkinter import simpledialog
+
+                root = tk.Tk()
+                root.withdraw()
+                root.attributes("-topmost", True)
+                cmd = simpledialog.askstring(APP_TITLE, "Type a command for Vethi AI:", parent=root)
+                root.destroy()
+                if cmd and cmd.strip():
+                    self.run_text_command_async(cmd.strip())
+            except Exception as exc:
+                log.exception("Text command dialog failed: %s", exc)
+
+        threading.Thread(target=_worker, name="vethi-cmd-dialog", daemon=True).start()
+
+    def start(self) -> None:
+        if self._worker is not None and self._worker.is_alive():
+            return
+        self._worker = threading.Thread(target=self._run_loop, name="vethi-voice-loop", daemon=True)
+        self._worker.start()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        self.force_listen_event.set()
+        if self._worker is not None:
+            self._worker.join(timeout=2.5)
+
+    def toggle_pause(self) -> None:
+        self.paused = not self.paused
+        if self.paused:
+            self.pending_intent = None
+            self.pending_expires_at = 0.0
+            self._set_state("paused", "Paused")
+            log.info("Assistant paused from tray.")
+        else:
+            self._set_state("listening", "Listening")
+            log.info("Assistant resumed from tray.")
+
+    def trigger_listen_now(self) -> None:
+        if self.paused:
+            self.paused = False
+        self.force_listen_event.set()
+        log.info("Manual Listen Now triggered.")
+
+    def connect_google_async(self) -> None:
+        def _worker() -> None:
+            if not google_workspace.is_google_configured():
+                self.speak("credentials.json was not found in the vethi folder.")
+                return
+            self.speak("Opening browser to connect Gmail and Google Calendar.")
+            try:
+                creds = google_workspace.get_credentials(interactive=True)
+                if creds and getattr(creds, "valid", False):
+                    self.speak("Google Workspace is connected and ready.")
+                else:
+                    self.speak("Google sign-in did not complete. Please try again.")
+            except Exception as exc:
+                log.exception("Google OAuth failed: %s", exc)
+                self.speak("Google connection failed. Please check the log file.")
+
+        threading.Thread(target=_worker, name="vethi-google-auth", daemon=True).start()
+
+    def _load_voice_profile(self) -> None:
+        profile_path = Path(getattr(config, "VOICE_PROFILE_PATH", Path(config.BASE_DIR) / "owner_voice.npy"))
+        if not profile_path.exists():
+            log.warning("Voice profile missing at %s; voice verification disabled until enrolled.", profile_path)
+            self.voice_profile = None
+            return
+        try:
+            self.voice_profile = voice_engine.load_voice_profile(profile_path)
+            log.info("Loaded owner voice profile from %s", profile_path)
+        except Exception as exc:
+            log.exception("Could not load voice profile: %s", exc)
+            self.voice_profile = None
+
+    def _record_once(self) -> Any:
+        raw = voice_engine.record_utterance(
+            max_seconds=getattr(config, "MAX_COMMAND_SECONDS", 10),
+            device=getattr(config, "MIC_DEVICE_INDEX", None),
+        )
+        return _unpack_audio(raw)
+
+    def _verify_owner(self, audio: Any) -> bool:
+        if self.voice_profile is None:
+            return True
+        try:
+            threshold = float(getattr(config, "VOICE_SIMILARITY_THRESHOLD", 0.72))
+            res = voice_engine.verify_speaker(audio, self.voice_profile, threshold)
+            ok, score = _unpack_verify(res)
+            if not ok:
+                log.info("Ignored non-owner voice (score=%s).", f"{score:.3f}" if score is not None else "n/a")
+            return ok
+        except Exception as exc:
+            log.exception("Speaker verification error: %s", exc)
+            return False
+
+    def _handle_confirmation(self, transcript: str, memory: MemoryStore) -> bool:
+        assert self.pending_intent is not None
+        decision = _classify_confirmation(transcript)
+        intent_to_run = self.pending_intent
+
+        if decision == "yes":
+            self.pending_intent = None
+            self.pending_expires_at = 0.0
+            self._set_state("thinking", "Executing...")
+            try:
+                reply = actions.execute_intent(intent_to_run, memory_store=memory, confirmed=True)
+            except Exception as exc:
+                log.exception("Confirmed action failed: %s", exc)
+                reply = "Sorry, that action failed. Please check the log file."
+            self._safe_log(memory, transcript, f"{intent_to_run.get('intent', 'unknown')}_confirmed", reply)
+            self.speak(reply)
+            return True
+
+        if decision == "no":
+            self.pending_intent = None
+            self.pending_expires_at = 0.0
+            self._safe_log(memory, transcript, "confirmation_cancelled", "Action cancelled.")
+            self.speak("Okay, cancelled.")
+            return True
+
+        # Unclear reply: if it contains the wake word, treat as a fresh command instead.
+        matched, _ = _unpack_wake(voice_engine.matches_wake_word(transcript), transcript)
+        if matched:
+            self.pending_intent = None
+            self.pending_expires_at = 0.0
+            return False
+
+        self.speak("Please say yes to confirm, or no to cancel.")
+        return True
+
+    def _safe_log(self, memory: MemoryStore, user_text: str, intent: str, summary: str) -> None:
+        try:
+            memory.log_command(user_text, intent, str(summary)[:250])
+        except Exception as exc:
+            log.warning("Could not write command history: %s", exc)
+
+    def _handle_command(self, command_text: str, memory: MemoryStore) -> None:
+        cmd = command_text.strip()
+        if not cmd:
+            return
+        norm = _normalize_phrase(cmd)
+        log.info("COMMAND: %s", cmd)
+        _safe_print(f"[YOU] {cmd}")
+
+        if any(p in norm for p in PAUSE_PHRASES):
+            self.paused = True
+            self.pending_intent = None
+            self.pending_expires_at = 0.0
+            self.speak("Paused listening. Click Resume from the tray icon whenever you need me.")
+            return
+
+        if any(p in norm for p in EXIT_PHRASES):
+            self.speak(f"Closing {APP_TITLE}. Goodbye.")
+            self.stop_event.set()
+            if self.icon is not None:
+                try:
+                    self.icon.stop()
+                except Exception:
+                    pass
+            return
+
+        self._set_state("thinking", "Thinking...")
+        intent_data: Any = None
+        try:
+            intent_data = brain.try_local_shortcut(cmd)
+        except Exception as exc:
+            log.warning("Local shortcut check failed: %s", exc)
+
+        if not isinstance(intent_data, dict) or not intent_data.get("intent"):
+            try:
+                intent_data = brain.parse_intent(cmd, memory_store=memory)
+            except Exception as exc:
+                log.exception("Intent parsing failed: %s", exc)
+                self.speak("Sorry, I could not process that right now.")
+                return
+
+        if not isinstance(intent_data, dict):
+            self.speak("Sorry, I did not understand that command.")
+            return
+
+        intent_name = str(intent_data.get("intent", "unknown"))
+        log.info("INTENT: %s -> %s", intent_name, {k: v for k, v in intent_data.items() if k != "reply"})
+
+        try:
+            reply = actions.execute_intent(intent_data, memory_store=memory, confirmed=False)
+        except Exception as exc:
+            log.exception("Action execution failed: %s", exc)
+            reply = "Sorry, something went wrong running that action."
+
+        reply_str = str(reply or "Done.")
+        needs_confirm = bool(intent_data.get("needs_confirmation")) or "please confirm" in reply_str.lower()
+        if needs_confirm and "confirm" in reply_str.lower():
+            self.pending_intent = intent_data
+            self.pending_expires_at = time.monotonic() + CONFIRM_TIMEOUT_SECONDS
+            self._set_state("confirm", "Waiting for yes/no")
+
+        self._safe_log(memory, cmd, intent_name, reply_str)
+        self.speak(reply_str)
+
+    def _run_loop(self) -> None:
+        self._load_voice_profile()
+        # Pre-warm local app index in background without slowing startup
+        threading.Thread(target=app_registry.load_index, name="vethi-app-preload", daemon=True).start()
+        db_path = Path(getattr(config, "MEMORY_DB_PATH", Path(config.BASE_DIR) / "vedhi_memory.db"))
+        memory = MemoryStore(db_path=db_path)
+
+        try:
+            self._set_state("listening", "Listening")
+            if self.announce:
+                self.speak(f"{APP_TITLE} is online and listening.")
+
+            while not self.stop_event.is_set():
+                if self.pending_intent is not None and time.monotonic() > self.pending_expires_at:
+                    log.info("Pending confirmation timed out.")
+                    self.pending_intent = None
+                    self.pending_expires_at = 0.0
+                    self.speak("Confirmation timed out. Action cancelled.")
+
+                force_now = self.force_listen_event.is_set()
+                if force_now:
+                    self.force_listen_event.clear()
+
+                if self.paused and not force_now:
+                    time.sleep(0.25)
+                    continue
+
+                try:
+                    audio = self._record_once()
+                except Exception as exc:
+                    log.warning("Microphone capture error: %s", exc)
+                    time.sleep(0.6)
+                    continue
+
+                if not _has_audio(audio):
+                    continue
+
+                if not self._verify_owner(audio):
+                    continue
+
+                self._set_state("thinking", "Transcribing...")
+                try:
+                    transcript = str(voice_engine.transcribe_audio(audio) or "").strip()
+                except Exception as exc:
+                    log.warning("Transcription failed: %s", exc)
+                    self._set_state("listening", "Listening")
+                    continue
+
+                if not transcript:
+                    self._set_state("listening", "Listening")
+                    continue
+
+                log.info("HEARD: %s", transcript)
+
+                if self.pending_intent is not None:
+                    handled = self._handle_confirmation(transcript, memory)
+                    if handled:
+                        continue
+
+                if force_now:
+                    command_text = _strip_wake_words(transcript) or transcript
+                    self._handle_command(command_text, memory)
+                    self.start_follow_up_window()
+                    continue
+
+                matched, remainder = _unpack_wake(voice_engine.matches_wake_word(transcript), transcript)
+                if not matched:
+                    if self.in_follow_up_window():
+                        log.info("FOLLOW-UP: %s", transcript)
+                        self._handle_command(transcript, memory)
+                        self.start_follow_up_window()
+                        continue
+                    self._set_state("listening", "Listening")
+                    continue
+
+                if not remainder:
+                    self.start_follow_up_window()
+                    self.speak("Hi! I'm listening.")
+                    try:
+                        follow_audio = self._record_once()
+                    except Exception as exc:
+                        log.warning("Follow-up capture error: %s", exc)
+                        continue
+                    if not _has_audio(follow_audio) or not self._verify_owner(follow_audio):
+                        continue
+                    self._set_state("thinking", "Transcribing...")
+                    try:
+                        remainder = str(voice_engine.transcribe_audio(follow_audio) or "").strip()
+                    except Exception as exc:
+                        log.warning("Follow-up transcription failed: %s", exc)
+                        continue
+                    if not remainder:
+                        continue
+                    # Ignore if the user accidentally repeated only the wake word
+                    _, cleaned_rem = _unpack_wake(voice_engine.matches_wake_word(remainder), remainder)
+                    if cleaned_rem:
+                        remainder = cleaned_rem
+
+                self._handle_command(remainder, memory)
+                self.start_follow_up_window()
+        finally:
+            try:
+                memory.close()
+            except Exception:
+                pass
+            log.info("Voice loop stopped cleanly.")
+
+
+def _open_path(path: Path) -> None:
+    try:
+        if path.exists():
+            os.startfile(str(path))  # type: ignore[attr-defined]
+    except Exception as exc:
+        log.warning("Could not open %s: %s", path, exc)
+
+
+def run_app(console: bool = False, no_tray: bool = False, quiet: bool = False) -> int:
+    _configure_logging(console=console)
+    port = int(getattr(config, "SINGLE_INSTANCE_PORT", 47391))
+    lock = SingleInstanceLock(port)
+    if not lock.acquire():
+        msg = f"{APP_TITLE} is already running (port {port} in use)."
+        log.warning(msg)
+        _safe_print(msg)
+        return 0
+
+    assistant = VethiAssistant(announce=not quiet)
+    base_dir = Path(getattr(config, "BASE_DIR", Path(__file__).resolve().parent))
+    log_path = Path(getattr(config, "LOG_PATH", base_dir / "vethi.log"))
+    ensure_app_icon(base_dir / "vethi_icon.ico")
+
+    try:
+        if no_tray:
+            _safe_print(f"=== {APP_TITLE} running (console mode, Ctrl+C to exit) ===")
+            assistant.start()
+            while not assistant.stop_event.is_set():
+                time.sleep(0.3)
+            return 0
+
+        def on_exit(icon: pystray.Icon, _item: pystray.MenuItem) -> None:
+            assistant.stop_event.set()
+            icon.stop()
+
+        menu = pystray.Menu(
+            pystray.MenuItem(lambda _i: f"{APP_TITLE} ({assistant.status_text})", None, enabled=False),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Listen Now", lambda _i, _m: assistant.trigger_listen_now()),
+            pystray.MenuItem("Type Command...", lambda _i, _m: assistant.prompt_text_command()),
+            pystray.MenuItem("Morning Briefing", lambda _i, _m: assistant.run_text_command_async("morning briefing")),
+            pystray.MenuItem(
+                lambda _i: "Hide Vethi HUD" if (assistant.hud and assistant.hud.is_visible()) else "Show Vethi HUD",
+                lambda _i, _m: assistant.hud.toggle() if assistant.hud else None,
+            ),
+            pystray.MenuItem(
+                lambda _i: "Resume Listening" if assistant.paused else "Pause Listening",
+                lambda _i, _m: assistant.toggle_pause(),
+            ),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Refresh App Index", lambda _i, _m: assistant.refresh_apps_async()),
+            pystray.MenuItem("Connect Google (Gmail & Calendar)", lambda _i, _m: assistant.connect_google_async()),
+            pystray.MenuItem("Test Voice", lambda _i, _m: threading.Thread(target=assistant.speak, args=(f"{APP_TITLE} is online and ready.",), daemon=True).start()),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("View Vethi Avatar", lambda _i, _m: _open_path(base_dir / "vethi_avatar.png")),
+            pystray.MenuItem("Open Progress Log", lambda _i, _m: _open_path(base_dir / "PROGRESS.txt")),
+            pystray.MenuItem("Open Project Folder", lambda _i, _m: _open_path(base_dir)),
+            pystray.MenuItem("Open Log File", lambda _i, _m: _open_path(log_path)),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(f"Exit {APP_TITLE}", on_exit),
+        )
+
+        hud = VethiHUD(
+            get_state=assistant.get_hud_state,
+            on_listen=assistant.trigger_listen_now,
+            on_type_cmd=assistant.prompt_text_command,
+            on_briefing=lambda: assistant.run_text_command_async("morning briefing"),
+            avatar_path=base_dir / "vethi_avatar.png",
+        )
+        assistant.attach_hud(hud)
+        hud.show()
+
+        icon = pystray.Icon(
+            "vethi_ai_desktop",
+            make_tray_image("listening"),
+            f"{APP_TITLE} - Starting...",
+            menu,
+        )
+        assistant.attach_icon(icon)
+        assistant.start()
+        icon.run()
+        return 0
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        if assistant.hud is not None:
+            assistant.hud.close()
+        assistant.stop()
+        lock.release()
+        log.info("%s exited cleanly.", APP_TITLE)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=APP_TITLE)
+    parser.add_argument("--console", action="store_true", help="Print logs to console.")
+    parser.add_argument("--no-tray", action="store_true", help="Run without system tray icon.")
+    parser.add_argument("--quiet", action="store_true", help="Skip startup spoken greeting.")
+    args = parser.parse_args()
+    return run_app(console=args.console, no_tray=args.no_tray, quiet=args.quiet)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

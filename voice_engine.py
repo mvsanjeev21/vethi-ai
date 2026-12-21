@@ -1,0 +1,394 @@
+"""Fast voice capture, speaker auth, Groq Whisper STT, and cached Edge-TTS for Vedhi AI."""
+
+from __future__ import annotations
+
+import asyncio
+import difflib
+import hashlib
+import io
+import os
+import re
+import time
+import uuid
+import wave
+from pathlib import Path
+
+import comtypes
+import edge_tts
+import numpy as np
+import pygame
+import pyttsx3
+import sounddevice as sd
+from groq import Groq
+from scipy.fftpack import dct
+
+import config
+
+logger = config.setup_logging()
+
+_GROQ_CLIENT: Groq | None = None
+_MIXER_READY: bool = False
+
+
+def _get_groq_client() -> Groq:
+    global _GROQ_CLIENT
+    if _GROQ_CLIENT is None:
+        _GROQ_CLIENT = Groq(api_key=config.GROQ_API_KEY)
+    return _GROQ_CLIENT
+
+
+def _ensure_mixer() -> None:
+    global _MIXER_READY
+    if not _MIXER_READY or not pygame.mixer.get_init():
+        pygame.mixer.init()
+        _MIXER_READY = True
+
+
+def list_input_devices() -> list[dict]:
+    devices = []
+    for i, dev in enumerate(sd.query_devices()):
+        if dev["max_input_channels"] > 0:
+            devices.append(
+                {
+                    "index": i,
+                    "name": dev["name"],
+                    "channels": dev["max_input_channels"],
+                    "sample_rate": int(dev["default_samplerate"]),
+                }
+            )
+    return devices
+
+
+def record_utterance(
+    max_seconds: float | None = None,
+    device: int | None = config.MIC_DEVICE_INDEX,
+) -> np.ndarray | None:
+    limit_seconds = float(max_seconds if max_seconds is not None else config.MAX_COMMAND_SECONDS)
+    audio_buffer: list[np.ndarray] = []
+    triggered = False
+    speech_started_at = 0.0
+    last_speech_at = 0.0
+    silence_limit = float(getattr(config, "SILENCE_ENDPOINT_SECONDS", 0.65))
+
+    def callback(indata, frames, cb_time, status):
+        nonlocal triggered, speech_started_at, last_speech_at
+        now = time.monotonic()
+        rms = float(np.sqrt(np.mean(indata ** 2)))
+        if rms > config.RMS_SPEECH_THRESHOLD:
+            if not triggered:
+                triggered = True
+                speech_started_at = now
+            last_speech_at = now
+        if triggered:
+            audio_buffer.append(indata.copy())
+
+    start_at = time.monotonic()
+    with sd.InputStream(
+        device=device,
+        channels=config.CHANNELS,
+        samplerate=config.SAMPLE_RATE,
+        callback=callback,
+    ):
+        while time.monotonic() - start_at < limit_seconds:
+            sd.sleep(50)
+            if triggered:
+                now = time.monotonic()
+                if (now - speech_started_at) >= config.MIN_SPEECH_SECONDS and (
+                    now - last_speech_at
+                ) >= silence_limit:
+                    break
+
+    if not triggered or not audio_buffer:
+        return None
+    full_audio = np.concatenate(audio_buffer, axis=0).flatten()
+    if len(full_audio) < config.MIN_SPEECH_SECONDS * config.SAMPLE_RATE:
+        return None
+    return full_audio
+
+
+def extract_voice_embedding(audio: np.ndarray, sr: int = config.SAMPLE_RATE) -> np.ndarray:
+    if len(audio) == 0:
+        raise ValueError("Audio is empty")
+    rms = np.sqrt(np.mean(audio ** 2))
+    if rms < 1e-4:
+        raise ValueError("Audio is silent")
+    pre_emph = 0.97
+    emphasized = np.append(audio[0], audio[1:] - pre_emph * audio[:-1])
+    frame_len = int(0.025 * sr)
+    frame_step = int(0.010 * sr)
+    if len(emphasized) < frame_len:
+        emphasized = np.pad(emphasized, (0, frame_len - len(emphasized)))
+    num_frames = 1 + int(np.floor((len(emphasized) - frame_len) / frame_step))
+    indices = (
+        np.tile(np.arange(0, frame_len), (num_frames, 1))
+        + np.tile(np.arange(0, num_frames * frame_step, frame_step), (frame_len, 1)).T
+    )
+    frames = emphasized[indices.astype(np.int32)] * np.hamming(frame_len)
+    frame_energies = np.sum(frames ** 2, axis=1) / frame_len
+    max_e = np.max(frame_energies)
+    if max_e <= 1e-9:
+        raise ValueError("Audio has no voiced content")
+    voiced = frames[frame_energies >= max_e * 0.02]
+    if len(voiced) == 0:
+        raise ValueError("No voiced frames")
+    nfft = 512
+    mag = np.abs(np.fft.rfft(voiced, nfft))
+    pow_frames = (mag ** 2) / nfft
+    freqs = np.fft.rfftfreq(nfft, 1.0 / sr)
+    nfilt = 26
+    low_mel = 2595 * np.log10(1 + 80 / 700.0)
+    high_mel = 2595 * np.log10(1 + min(sr / 2, 7500.0) / 700.0)
+    mel_pts = np.linspace(low_mel, high_mel, nfilt + 2)
+    hz_pts = 700.0 * (10 ** (mel_pts / 2595.0) - 1.0)
+    bins = np.floor((nfft + 1) * hz_pts / sr).astype(int)
+    fbank = np.zeros((nfilt, int(nfft // 2 + 1)))
+    for m in range(1, nfilt + 1):
+        for k in range(bins[m - 1], bins[m]):
+            fbank[m - 1, k] = (k - bins[m - 1]) / (bins[m] - bins[m - 1] + 1e-12)
+        for k in range(bins[m], bins[m + 1]):
+            fbank[m - 1, k] = (bins[m + 1] - k) / (bins[m + 1] - bins[m] + 1e-12)
+    fb_energies = np.dot(pow_frames, fbank.T)
+    norm_fb = fb_energies / (np.sum(fb_energies, axis=1, keepdims=True) + 1e-12)
+    mfcc = dct(np.log(norm_fb + 1e-5), type=2, axis=1, norm="ortho")[:, :13]
+    centroid = np.sum(freqs * pow_frames, axis=1) / (np.sum(pow_frames, axis=1) + 1e-12)
+    cumsum = np.cumsum(pow_frames, axis=1)
+    rolloff = freqs[np.argmax(cumsum >= 0.85 * (cumsum[:, -1:] + 1e-12), axis=1)]
+    flatness = np.exp(np.mean(np.log(pow_frames + 1e-12), axis=1)) / (
+        np.mean(pow_frames, axis=1) + 1e-12
+    )
+    zcr = np.mean(np.abs(np.diff(np.signbit(voiced).astype(int), axis=1)), axis=1)
+    vec = np.concatenate(
+        [
+            np.mean(mfcc, axis=0),
+            np.std(mfcc, axis=0),
+            [
+                np.mean(centroid) / 4000,
+                np.std(centroid) / 4000,
+                np.mean(rolloff) / 4000,
+                np.std(rolloff) / 4000,
+                np.mean(flatness),
+                np.std(flatness),
+                np.mean(zcr),
+                np.std(zcr),
+            ],
+        ]
+    )
+    return (vec / np.linalg.norm(vec)).astype(np.float32)
+
+
+def load_voice_profile(path: Path = config.VOICE_PROFILE_PATH) -> np.ndarray | None:
+    return np.load(path) if path.exists() else None
+
+
+def verify_speaker(
+    audio: np.ndarray,
+    profile: np.ndarray | None = None,
+    threshold: float = config.VOICE_SIMILARITY_THRESHOLD,
+) -> tuple[bool, float]:
+    if profile is None:
+        return True, 1.0
+    try:
+        embedding = extract_voice_embedding(audio)
+        sim = float(np.dot(embedding, profile))
+        return sim >= threshold, sim
+    except Exception as e:
+        logger.error("Verification failed: %s", e)
+        return False, 0.0
+
+
+def audio_to_wav_bytes(audio: np.ndarray) -> bytes:
+    """Encode float32 PCM audio directly to WAV bytes in memory (no disk I/O)."""
+    clipped = np.clip(audio, -1.0, 1.0)
+    audio_int16 = (clipped * 32767).astype(np.int16)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(config.CHANNELS)
+        wf.setsampwidth(2)
+        wf.setframerate(config.SAMPLE_RATE)
+        wf.writeframes(audio_int16.tobytes())
+    return buf.getvalue()
+
+
+def is_hallucination(text: str) -> bool:
+    """Filter common Whisper hallucinations produced on silence or room noise."""
+    norm = re.sub(r"[^a-z0-9\s.]", "", (text or "").lower()).strip()
+    norm = re.sub(r"\s+", " ", norm).strip(" .")
+    if not norm:
+        return True
+    hallucinations = getattr(config, "WHISPER_HALLUCINATIONS", set())
+    if norm in hallucinations:
+        return True
+    if norm.startswith("subtitles by") or norm.startswith("thank you for watching"):
+        return True
+    return False
+
+
+def correct_speech_text(text: str) -> str:
+    """Apply fast regex corrections for common Whisper mishearings."""
+    result = (text or "").strip()
+    if not result:
+        return ""
+    for pattern, replacement in getattr(config, "SPEECH_CORRECTIONS", []):
+        result = re.sub(pattern, replacement, result, flags=re.IGNORECASE)
+    return result.strip()
+
+
+def transcribe_audio(audio: np.ndarray) -> str:
+    """Transcribe audio via persistent Groq Whisper client directly from memory."""
+    try:
+        wav_bytes = audio_to_wav_bytes(audio)
+        client = _get_groq_client()
+        response = client.audio.transcriptions.create(
+            model=config.GROQ_STT_MODEL,
+            file=("audio.wav", wav_bytes, "audio/wav"),
+            language=config.STT_LANGUAGE,
+            prompt=config.STT_PROMPT,
+            response_format="text",
+        )
+        raw = response.strip() if isinstance(response, str) else str(response).strip()
+        if is_hallucination(raw):
+            logger.debug("Filtered Whisper hallucination: %r", raw)
+            return ""
+        return correct_speech_text(raw)
+    except Exception as e:
+        logger.error("Transcription failed: %s", e)
+        return ""
+
+
+def _strip_single_wake_prefix(text: str) -> tuple[bool, str]:
+    raw = text.strip()
+    if not raw:
+        return False, ""
+
+    # 1. Exact pattern match against WAKE_WORDS (with optional greeting prefix)
+    for word in sorted(config.WAKE_WORDS, key=len, reverse=True):
+        tokens = [re.escape(tok) for tok in word.lower().split()]
+        if not tokens:
+            continue
+        pattern = (
+            r"^[\W_]*(?:(?:hey|hi|ok|okay|hello|yo|please)[\W_]+)?"
+            + r"[\W_]+".join(tokens)
+            + r"(?=$|[\W_])[\W_]*"
+        )
+        match = re.match(pattern, raw, flags=re.IGNORECASE)
+        if match:
+            return True, raw[match.end() :].strip()
+
+    # 2. Fuzzy fallback on the first 1-2 words (catches e.g. "Vedy", "Veti", "Wethi")
+    words = re.findall(r"[A-Za-z]+", raw)
+    if words:
+        first = words[0].lower()
+        target_idx = 0
+        if first in {"hey", "hi", "ok", "okay", "hello", "yo"} and len(words) >= 2:
+            target_idx = 1
+        candidate = words[target_idx].lower()
+        if len(candidate) >= 4:
+            targets = ("vethi", "vedhi", "vedi", "vedy", "vaidhi", "vedha")
+            best = difflib.get_close_matches(candidate, targets, n=1, cutoff=0.75)
+            if best:
+                # Find end of matched token in raw string
+                m = re.match(
+                    rf"^[\W_]*(?:(?:hey|hi|ok|okay|hello|yo)[\W_]+)?{re.escape(words[target_idx])}[\W_]*",
+                    raw,
+                    flags=re.IGNORECASE,
+                )
+                if m:
+                    return True, raw[m.end() :].strip()
+
+    return False, ""
+
+
+def matches_wake_word(text: str) -> tuple[bool, str]:
+    """Detect wake word (including repeated wake words like 'Hey Vedi, Hey Vedi')."""
+    matched, remainder = _strip_single_wake_prefix(text)
+    if not matched:
+        return False, ""
+
+    # Strip repeated wake words ("Hey Vedi, Hey Vedi" -> remainder "")
+    for _ in range(3):
+        again, next_rem = _strip_single_wake_prefix(remainder)
+        if again:
+            remainder = next_rem
+        else:
+            break
+
+    # Drop trailing standalone "ai" if user said "Hey Vethi AI"
+    if remainder.lower() in {"ai", "a i"}:
+        remainder = ""
+
+    return True, remainder.strip()
+
+
+def _tts_cache_path(text: str) -> Path | None:
+    if len(text) > 90:
+        return None
+    cache_dir = Path(getattr(config, "TTS_CACHE_DIR", config.BASE_DIR / "tts_cache"))
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    digest = hashlib.sha1(f"{config.TTS_VOICE}|{text.strip().lower()}".encode("utf-8")).hexdigest()[:16]
+    return cache_dir / f"{digest}.mp3"
+
+
+def speak(text: str, use_edge: bool = True) -> bool:
+    clean = (text or "").strip()
+    if not clean:
+        return True
+
+    cache_path = _tts_cache_path(clean)
+    is_cached = cache_path is not None and cache_path.exists() and cache_path.stat().st_size > 200
+    target_mp3 = cache_path if cache_path is not None else (config.BASE_DIR / f"temp_speech_{uuid.uuid4().hex}.mp3")
+    should_delete = cache_path is None
+
+    if use_edge:
+        try:
+            if not is_cached:
+                asyncio.run(edge_tts.Communicate(clean, config.TTS_VOICE).save(target_mp3))
+            _ensure_mixer()
+            pygame.mixer.music.load(str(target_mp3))
+            pygame.mixer.music.play()
+            while pygame.mixer.music.get_busy():
+                pygame.time.Clock().tick(20)
+            return True
+        except Exception as e:
+            logger.warning("Edge-TTS failed: %s", e)
+            # Remove corrupt partial cache file if created
+            if cache_path is not None and cache_path.exists():
+                should_delete = True
+        finally:
+            try:
+                if pygame.mixer.get_init():
+                    pygame.mixer.music.stop()
+                    pygame.mixer.music.unload()
+            except Exception:
+                pass
+            if should_delete:
+                try:
+                    if target_mp3.exists():
+                        os.remove(target_mp3)
+                except OSError as e:
+                    logger.warning("Could not remove temp mp3 %s: %s", target_mp3, e)
+
+    try:
+        comtypes.CoInitialize()
+        engine = pyttsx3.init()
+        engine.say(clean)
+        engine.runAndWait()
+        return True
+    except Exception as e:
+        logger.error("TTS fallback failed: %s", e)
+        return False
+    finally:
+        comtypes.CoUninitialize()
+
+
+def save_wav(audio: np.ndarray, path: Path) -> Path:
+    audio = np.clip(audio, -1.0, 1.0)
+    audio_int16 = (audio * 32767).astype(np.int16)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(config.CHANNELS)
+        wf.setsampwidth(2)
+        wf.setframerate(config.SAMPLE_RATE)
+        wf.writeframes(audio_int16.tobytes())
+    return path

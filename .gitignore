@@ -1,0 +1,14 @@
+.env
+keys.txt
+credentials.json
+token.json
+owner_voice.npy
+vedhi_memory.db
+vedhi_ai.log
+app_index.json
+tts_cache/
+temp_*.wav
+temp_*.mp3
+__pycache__/
+venv/
+*.pyc
