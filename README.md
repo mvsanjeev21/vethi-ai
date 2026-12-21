@@ -99,6 +99,26 @@ It is a no-op stub when tkinter or Windows colour-key transparency is unavailabl
 `OVERLAY_ENABLED=false` turns it off entirely. `hud.py` keeps its own small window; both
 close cleanly on shutdown (they destroy the window and join their thread).
 
+## Humanoid view
+
+An optional immersive avatar window, opened only when you ask for it:
+
+- say **"open humanoid"** / **"humanoid mode"**, use the tray item
+  **Open Humanoid View**, or press it again to close;
+- close with **"close humanoid"** / **"exit humanoid"** / **"normal view"**,
+  `Esc`, or the same tray item. It never closes on a timer.
+
+Both intents are answered by `brain.try_local_shortcut()` with zero API calls, so
+they work even without a Groq key. The window is borderless and fullscreen;
+`F11` or a double-click toggles a windowed size, `Esc` closes it.
+
+It renders with tkinter Canvas + Pillow only (no OpenGL, no shaders, no video
+file): an ~11 s morph (plasma orb -> implode -> white core -> two-arm galaxy ->
+dotted wireframe bust -> sternum shockwave -> neon line-art bust), then a
+faceless bust with flowing hair strands, breathing shimmer, an occasional forked
+lightning arc, and a pulse tied to LISTENING / WORKING / SPEAKING / IDLE. Voice
+commands keep working while it is open because it runs on its own thread.
+
 ## Privacy defaults
 
 WhatsApp messages are drafted, never auto-sent, until you change

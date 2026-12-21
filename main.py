@@ -21,6 +21,7 @@ import app_registry
 import brain
 import config
 import google_workspace
+import humanoid_view
 import overlay
 from hud import VethiHUD
 from memory_store import MemoryStore
@@ -244,6 +245,8 @@ class VethiAssistant:
         self._worker: Optional[threading.Thread] = None
         self.hud: Optional[VethiHUD] = None
         self.overlay: Optional[overlay.VethiOverlay] = None
+        self.humanoid: Optional[humanoid_view.HumanoidView] = None
+        self._humanoid_lock = threading.Lock()
         tools.set_notify_callback(self.speak)
 
     def get_hud_state(self) -> tuple[str, str]:
@@ -256,6 +259,66 @@ class VethiAssistant:
 
     def attach_overlay(self, overlay_view: overlay.VethiOverlay) -> None:
         self.overlay = overlay_view
+
+    # -- humanoid view ------------------------------------------------------
+    @property
+    def humanoid_open(self) -> bool:
+        return bool(self.humanoid is not None and self.humanoid.is_open)
+
+    def open_humanoid(self) -> bool:
+        """Open the immersive avatar window (never automatic, always on request)."""
+        with self._humanoid_lock:
+            try:
+                if self.humanoid is None:
+                    self.humanoid = humanoid_view.HumanoidView(on_close=self._on_humanoid_closed)
+                opened = self.humanoid.open()
+                if opened:
+                    self.humanoid.set_state(humanoid_view.state_for_tray(self.state))
+            except Exception as exc:
+                log.warning("Could not open the humanoid view: %s", exc)
+                opened = False
+        log.info("Humanoid view open=%s", opened)
+        self._refresh_menu()
+        return opened
+
+    def close_humanoid(self) -> None:
+        view = self.humanoid
+        if view is None:
+            return
+        try:
+            view.close()
+        except Exception as exc:
+            log.warning("Humanoid close failed: %s", exc)
+        log.info("Humanoid view closed.")
+        self._refresh_menu()
+
+    def toggle_humanoid(self) -> None:
+        if self.humanoid_open:
+            self.close_humanoid()
+        else:
+            self.open_humanoid()
+
+    def _on_humanoid_closed(self) -> None:
+        log.info("Humanoid window exited.")
+        self._refresh_menu()
+
+    def _refresh_menu(self) -> None:
+        icon = self.icon
+        if icon is None:
+            return
+        try:
+            icon.update_menu()
+        except Exception:
+            pass
+
+    def _push_humanoid(self, tray_state: str) -> None:
+        view = self.humanoid
+        if view is None:
+            return
+        try:
+            view.set_state(humanoid_view.state_for_tray(tray_state))
+        except Exception as exc:
+            log.debug("Humanoid state push failed: %s", exc)
 
     def attach_icon(self, icon: pystray.Icon) -> None:
         self.icon = icon
@@ -270,6 +333,7 @@ class VethiAssistant:
         self._overlay_state = target
         self._refresh_icon()
         self._push_overlay(target, label)
+        self._push_humanoid(state)
 
     def _push_overlay(self, state: str, label: str = "") -> None:
         """Mirror the current state onto the click-through overlay (visual only)."""
@@ -600,11 +664,21 @@ class VethiAssistant:
             self._stop_exit(cmd)
             return
 
-        try:
-            reply = actions.execute_intent(intent_data, memory_store=memory, confirmed=False)
-        except Exception as exc:
-            log.exception("Action execution failed: %s", exc)
-            reply = "Sorry, something went wrong running that action."
+        if intent_name == "open_humanoid":
+            reply = (
+                "Opening the humanoid view."
+                if self.open_humanoid()
+                else "The humanoid view is not available on this system."
+            )
+        elif intent_name == "close_humanoid":
+            self.close_humanoid()
+            reply = "Back to the compact view."
+        else:
+            try:
+                reply = actions.execute_intent(intent_data, memory_store=memory, confirmed=False)
+            except Exception as exc:
+                log.exception("Action execution failed: %s", exc)
+                reply = "Sorry, something went wrong running that action."
 
         reply_str = str(reply or "Done.")
         needs_confirm = bool(intent_data.get("needs_confirmation")) or "please confirm" in reply_str.lower()
@@ -845,6 +919,10 @@ def run_app(console: bool = False, no_tray: bool = False, quiet: bool = False) -
                 lambda _i, _m: assistant.hud.toggle() if assistant.hud else None,
             ),
             pystray.MenuItem(
+                lambda _i: "Close Humanoid View" if assistant.humanoid_open else "Open Humanoid View",
+                lambda _i, _m: assistant.toggle_humanoid(),
+            ),
+            pystray.MenuItem(
                 lambda _i: "Resume Listening" if assistant.paused else "Pause Listening",
                 lambda _i, _m: assistant.toggle_pause(),
             ),
@@ -888,6 +966,8 @@ def run_app(console: bool = False, no_tray: bool = False, quiet: bool = False) -
             assistant.hud.close()
         if assistant.overlay is not None:
             assistant.overlay.close()
+        if assistant.humanoid is not None:
+            assistant.humanoid.close()
         assistant.stop()
         lock.release()
         log.info("%s exited cleanly.", APP_TITLE)

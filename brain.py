@@ -188,6 +188,17 @@ def try_local_shortcut(text: str) -> dict[str, Any] | None:
     if not clean:
         return None
 
+    # Humanoid view toggles are pure UI: answer them before any app-name matching.
+    if "humanoid" in clean:
+        if any(word in clean for word in ("close", "exit", "stop", "hide", "shut", "off")):
+            return {"intent": "close_humanoid", "reply": "Back to the compact view."}
+        return {
+            "intent": "open_humanoid",
+            "reply": "Opening the humanoid view. Say close humanoid or press Escape to come back.",
+        }
+    if clean in {"normal view", "back to normal view", "normal mode"}:
+        return {"intent": "close_humanoid", "reply": "Back to the compact view."}
+
     now = datetime.now()
 
     if clean in {
