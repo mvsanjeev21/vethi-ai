@@ -149,6 +149,14 @@ STT_PROMPT_TOKEN_BUDGET: int = 180
 VOICE_SIMILARITY_THRESHOLD: float = 0.72
 
 MEMORY_DB_PATH: Path = BASE_DIR / "vedhi_memory.db"
+# Local personal knowledge base (FTS5 over the user's own files).
+KNOWLEDGE_DB_PATH: Path = BASE_DIR / "knowledge_base.db"
+KNOWLEDGE_MAX_FILE_MB: int = _env_int("KNOWLEDGE_MAX_FILE_MB", 20)
+KNOWLEDGE_FOLDERS: list[Path] = [
+    Path(part.strip()).expanduser()
+    for part in _env("KNOWLEDGE_FOLDERS").split(",")
+    if part.strip()
+]
 LOG_PATH: Path = BASE_DIR / "vedhi_ai.log"
 APP_INDEX_PATH: Path = BASE_DIR / "app_index.json"
 TTS_CACHE_DIR: Path = BASE_DIR / "tts_cache"

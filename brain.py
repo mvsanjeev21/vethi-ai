@@ -1184,9 +1184,53 @@ def _yield_requested(yield_check: Callable[[], bool] | None) -> bool:
         return False
 
 
-def _agent_system_content(memory_store: MemoryStore | None = None) -> str:
+_KNOWLEDGE_HINTS: tuple[str, ...] = (
+    "my file",
+    "my files",
+    "my note",
+    "my notes",
+    "my document",
+    "my documents",
+    "my spreadsheet",
+    "my sheet",
+    "my folder",
+    "my resume",
+    "my invoice",
+    "in my files",
+    "from my files",
+    "search my",
+    "look in my",
+)
+
+
+def _wants_own_files(text: str) -> bool:
+    low = str(text or "").lower()
+    return any(hint in low for hint in _KNOWLEDGE_HINTS)
+
+
+def _knowledge_context(goal: str, limit: int = 3) -> str:
+    """Top-k snippets from the local index, or "" when nothing matches."""
+    try:
+        db_path = Path(getattr(config, "KNOWLEDGE_DB_PATH", Path("knowledge_base.db")))
+        if not db_path.exists():
+            return ""
+        import knowledge_base
+
+        kb = knowledge_base.default_kb()
+        if not kb.has_sources():
+            return ""
+        return kb.build_context(goal, limit=limit)
+    except Exception as exc:  # pragma: no cover - index is optional
+        logger.debug("Knowledge lookup unavailable: %s", exc)
+        return ""
+
+
+def _agent_system_content(memory_store: MemoryStore | None = None, goal: str = "") -> str:
     """Base operator prompt plus what the user taught VETHI (phone-scrubbed)."""
     content = _AGENT_SYSTEM_PROMPT + "\n" + agent_tools.observe_environment()
+    snippets = _knowledge_context(goal) if goal else ""
+    if snippets:
+        content += "\n\n" + snippets
     if memory_store is None:
         return content
     try:
@@ -1223,7 +1267,7 @@ def run_agent(
     turns_allowed = max(1, int(max_turns))
     transcript: list[tuple[str, str]] = []
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": _agent_system_content(memory_store)},
+        {"role": "system", "content": _agent_system_content(memory_store, text)},
         {"role": "user", "content": text},
     ]
 

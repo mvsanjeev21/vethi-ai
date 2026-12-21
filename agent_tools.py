@@ -165,6 +165,25 @@ TOOL_SPECS: list[dict[str, Any]] = [
         },
         ["kind"],
     ),
+    _schema(
+        "index_knowledge_folder",
+        "Index a folder of the user's own documents (txt, md, csv, pdf, docx, xlsx) into the local search index.",
+        {"folder": _STR},
+        ["folder"],
+    ),
+    _schema(
+        "search_knowledge",
+        "Search the user's indexed files and return short snippets with source filenames.",
+        {"query": _STR, "limit": _INT},
+        ["query"],
+    ),
+    _schema("list_indexed_sources", "List the files currently in the local knowledge index.", {}),
+    _schema(
+        "remove_indexed_source",
+        "Remove one file from the local knowledge index by name or full path.",
+        {"name": _STR},
+        ["name"],
+    ),
     _schema("finish", "Finish the task and return ONE short spoken sentence describing the result.", {"summary": _STR}, ["summary"]),
 ]
 
@@ -324,6 +343,54 @@ def dispatch(name: str, args: dict[str, Any], memory_store: Any = None) -> str:
             if memory_store is None:
                 return "ERROR: memory store unavailable."
             return _describe_learned(memory_store, str(args.get("kind", "all")))
+        if name == "index_knowledge_folder":
+            folder = str(args.get("folder", "")).strip()
+            if not folder:
+                return "ERROR: index_knowledge_folder needs a folder."
+            try:
+                import knowledge_base
+
+                stats = knowledge_base.default_kb().index_folder(folder)
+            except Exception as exc:
+                return f"ERROR: could not index that folder ({exc})."
+            return (
+                f"Indexed {stats['indexed']} files ({stats['chunks']} chunks); "
+                f"{stats['skipped']} unchanged, {stats['pruned']} removed, {stats['rejected']} skipped as private."
+            )
+        if name == "search_knowledge":
+            query = str(args.get("query", "")).strip()
+            if not query:
+                return "ERROR: search_knowledge needs a query."
+            try:
+                import knowledge_base
+
+                hits = knowledge_base.default_kb().search(query, int(args.get("limit") or 5))
+            except Exception as exc:
+                return f"ERROR: knowledge search failed ({exc})."
+            if not hits:
+                return "Nothing in the indexed files matches that."
+            return "\n".join(f"- {hit['label']}: {hit['snippet']}" for hit in hits)
+        if name == "list_indexed_sources":
+            try:
+                import knowledge_base
+
+                sources = knowledge_base.default_kb().list_sources()
+            except Exception as exc:
+                return f"ERROR: could not read the index ({exc})."
+            if not sources:
+                return "The knowledge index is empty."
+            return "\n".join(f"- {item['source']} ({item['chunk_count']} chunks)" for item in sources)
+        if name == "remove_indexed_source":
+            target = str(args.get("name", "")).strip()
+            if not target:
+                return "ERROR: remove_indexed_source needs a name."
+            try:
+                import knowledge_base
+
+                removed = knowledge_base.default_kb().remove_source(target)
+            except Exception as exc:
+                return f"ERROR: could not update the index ({exc})."
+            return f"Removed {target} from the index." if removed else f"{target} was not indexed."
         if name == "save_speech_correction":
             heard = str(args.get("misheard", "")).strip()
             meant = str(args.get("intended", "")).strip()

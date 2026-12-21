@@ -458,6 +458,69 @@ class VethiAssistant:
         if not ui_thread.ui_thread.post(self._ask_text_command):
             log.warning("Could not open the text command dialog.")
 
+    def index_knowledge_folder(self) -> None:
+        """Ask for a folder on the shared UI root, then index it off-thread."""
+        if not ui_thread.ui_thread.available:
+            log.warning("Knowledge folder dialog unavailable (tkinter missing).")
+            return
+        if not ui_thread.ui_thread.post(self._ask_knowledge_folder):
+            log.warning("Could not open the knowledge folder dialog.")
+
+    def _ask_knowledge_folder(self) -> None:
+        """Runs on the UI thread; askdirectory gets the shared root as parent."""
+        try:
+            from tkinter import filedialog
+
+            root = ui_thread.ui_thread.root
+            if root is None:
+                return
+            folder = filedialog.askdirectory(parent=root, title="Choose a folder to index")
+            if folder:
+                threading.Thread(
+                    target=self._index_knowledge_folder_worker,
+                    args=(folder,),
+                    name="vethi-kb-index",
+                    daemon=True,
+                ).start()
+        except Exception as exc:
+            log.warning("Knowledge folder dialog failed: %s", exc)
+
+    def _index_knowledge_folder_worker(self, folder: str) -> None:
+        try:
+            import knowledge_base
+
+            stats = knowledge_base.default_kb().index_folder(folder)
+            log.info(
+                "DECISION knowledge_indexed: %s indexed=%d chunks=%d skipped=%d pruned=%d rejected=%d",
+                folder,
+                stats["indexed"],
+                stats["chunks"],
+                stats["skipped"],
+                stats["pruned"],
+                stats["rejected"],
+            )
+            self.speak(f"Indexed {stats['indexed']} files from that folder.")
+        except Exception as exc:
+            log.exception("Knowledge indexing failed: %s", exc)
+
+    def _index_configured_knowledge(self) -> None:
+        """Re-index the folders listed in KNOWLEDGE_FOLDERS, in the background."""
+        try:
+            import knowledge_base
+
+            index = knowledge_base.default_kb()
+            for folder in getattr(config, "KNOWLEDGE_FOLDERS", []) or []:
+                stats = index.index_folder(folder)
+                log.info(
+                    "DECISION knowledge_indexed: %s indexed=%d chunks=%d pruned=%d",
+                    folder,
+                    stats["indexed"],
+                    stats["chunks"],
+                    stats["pruned"],
+                )
+        except Exception as exc:
+            log.warning("Startup knowledge indexing skipped: %s", exc)
+
     def _ask_text_command(self) -> None:
         """Runs on the UI thread; simpledialog gets the shared root as parent."""
         try:
@@ -865,6 +928,12 @@ class VethiAssistant:
         db_path = Path(getattr(config, "MEMORY_DB_PATH", Path(config.BASE_DIR) / "vedhi_memory.db"))
         memory = MemoryStore(db_path=db_path)
         _refresh_stt_terms(memory)
+        if getattr(config, "KNOWLEDGE_FOLDERS", None):
+            threading.Thread(
+                target=self._index_configured_knowledge,
+                name="vethi-kb-preload",
+                daemon=True,
+            ).start()
 
         try:
             self._set_state("listening", "Listening")
@@ -1032,6 +1101,7 @@ def run_app(console: bool = False, no_tray: bool = False, quiet: bool = False) -
             ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Refresh App Index", lambda _i, _m: assistant.refresh_apps_async()),
+            pystray.MenuItem("Index Knowledge Folder...", lambda _i, _m: assistant.index_knowledge_folder()),
             pystray.MenuItem("Connect Google (Gmail & Calendar)", lambda _i, _m: assistant.connect_google_async()),
             pystray.MenuItem("Test Voice", lambda _i, _m: threading.Thread(target=assistant.speak, args=(f"{APP_TITLE} is online and ready.",), daemon=True).start()),
             pystray.Menu.SEPARATOR,
